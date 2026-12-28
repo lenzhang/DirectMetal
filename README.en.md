@@ -42,13 +42,12 @@ Earlier device runs and host checks cover individual paths. **Batch G** is the p
 
 ## Quick start · Update the installed driver
 
-On the target system, use a pack-aware `piano-update`, Python 3.11+ and either `zstd` or Python 3.14+ with Zstandard support.
-Put **both** `directmetal-1.0.0-rc-arm64e.tar.zst` and `directmetal.manifest.json` in `./packs/`.
-Obtain `./SHA256SUMS` independently from a trusted release. The manifest is unsigned.
-The first line reads the **manifest** digest. Installation runs only if the dry run succeeds.
+On the target system, use a pack-aware `piano-update` (as of `v1.0.0-rc`, its POSIX `sh` installer handles `.tar.gz` natively with stock macOS tools — no Python 3.11+ or `zstd` required).
+Download `directmetal-1.0.0-rc-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.0.0-rc) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
+The manifest is unsigned; verify the **manifest** digest against `SHA256SUMS`. Installation runs only if the dry run succeeds.
 
 ```sh
-METAL_SHA256="$(awk '$2 ~ /(^|\/)directmetal\.manifest\.json$/ {print $1}' ./SHA256SUMS)" && test -n "$METAL_SHA256" &&
+METAL_SHA256="$(awk '$2 ~ /(^|\/)directmetal\.manifest\.json$/ {print $1}' ./packs/SHA256SUMS)" && test -n "$METAL_SHA256" &&
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256" --dry-run &&
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```

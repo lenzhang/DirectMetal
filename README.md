@@ -42,13 +42,12 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 
 ## 快速上手 · 热更新已安装的驱动
 
-目标系统需要支持增强包的 `piano-update`、Python 3.11+，以及 `zstd` 或支持 Zstandard 的 Python 3.14+。
-将 `directmetal-1.0.0-rc-arm64e.tar.zst` 和 `directmetal.manifest.json` **放在同一目录** `./packs/`。
-清单未签名，请从可信发布渠道单独取得 `./SHA256SUMS`。
-第一行提取的是**清单文件**的摘要。预检成功后，第三行才会执行安装。
+目标系统需要支持增强包的 `piano-update`（自 `v1.0.0-rc` 起内置纯 POSIX `sh` 解包，无需额外安装 Python 3.11+ 或 `zstd`）。
+从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.0.0-rc) 下载 `directmetal-1.0.0-rc-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
+清单未签名，请核对 `SHA256SUMS` 中**清单文件**的摘要。预检成功后，第三行才会执行安装。
 
 ```sh
-METAL_SHA256="$(awk '$2 ~ /(^|\/)directmetal\.manifest\.json$/ {print $1}' ./SHA256SUMS)" && test -n "$METAL_SHA256" &&
+METAL_SHA256="$(awk '$2 ~ /(^|\/)directmetal\.manifest\.json$/ {print $1}' ./packs/SHA256SUMS)" && test -n "$METAL_SHA256" &&
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256" --dry-run &&
 sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
 ```
