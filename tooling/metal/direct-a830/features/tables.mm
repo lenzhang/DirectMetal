@@ -31,7 +31,7 @@ void record_failure(FailureReason, const char*) { assert(false); }
 
 @interface Stages : NSObject {
 @public
-    std::array<NAMDirect4ArgumentTable*, 2> _tables;
+    std::array<NAMDirect4ArgumentTable*, kDirect4RenderStages> _tables;
     bool failed;
 }
 @end
@@ -112,7 +112,8 @@ int main()
         Replay replay;
         replay.bindKernel({.kind = Direct4Binding::Kind::buffer, .index = 0, .object = buffer,
                            .offset = NSUInteger(slot.value - 0x1000), .stride = slot.stride});
-        const bool renderOK = !encoder->failed && encoder->_tables[0] == table && !encoder->_tables[1];
+        const bool renderOK = !encoder->failed && encoder->_tables[0] == table && !encoder->_tables[1] &&
+                              encoder->_tables[2] == table && encoder->_tables[3] == table;
         const bool computeOK = replay.compute.word == 37 && table->_buffers[0].stride == 24;
         printf("pipeline=1 fallbacks=2 mixed-stages=%d compute=%d\n", renderOK, computeOK);
         replay.bindKernel({.kind = Direct4Binding::Kind::buffer, .index = 0});

@@ -50,6 +50,15 @@ struct DirectAmplification {
     BOOL tileSized;
 }
 @end
+// Its native pipeline is the vertex stage that draws what the mesh kernel wrote (DirectMesh.inc).
+@interface NAMDirectMeshPipeline : NAMDirectRenderPipeline {
+@public
+    NAMDirectComputePipeline* object;   // nil without an object function
+    NAMDirectComputePipeline* mesh;
+    NSUInteger gridMost;                // maxTotalThreadgroupsPerMeshGrid
+    MTLSize objectThreads, meshThreads; // the descriptor's required threadgroups
+}
+@end
 @implementation NAMDirectRenderPipeline
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
 - (BOOL)supportIndirectCommandBuffers { return indirectCommands; }
@@ -180,7 +189,8 @@ static piano_render_shader shader(id<MTLFunction> function, MTLFunctionType type
             : "missing Direct fragment render shader");
     }
     verifyObject((NAMDirectObject*)function, [NAMDirectFunction class], device);
-    if (function.functionType != type)
+    // The mesh function of a mesh pipeline takes the vertex function's place (makeRenderPipelineOfCount).
+    if (function.functionType != type && !(type == MTLFunctionTypeVertex && function.functionType == MTLFunctionTypeMesh))
         throw std::invalid_argument(type == MTLFunctionTypeVertex
             ? "Direct vertex render shader has non-vertex function type"
             : "Direct fragment render shader has non-fragment function type");
@@ -287,8 +297,10 @@ static id<MTLRenderPipelineState> makeRenderPipelineOfCount(id<MTLDevice> device
             ? PIANO_RENDER_VERTEX_STRIDE_DYNAMIC : u32(layout.stride);
         p.layouts[i] = {stride, u32(layout.stepFunction), u32(layout.stepRate)};
     }
-    p.tessellation = directTessellation(desc);
-    auto* state = [NAMDirectRenderPipeline new];
+    const bool mesh = desc.vertexFunction.functionType == MTLFunctionTypeMesh;
+    if (!mesh)
+        p.tessellation = directTessellation(desc);
+    NAMDirectRenderPipeline* state = [mesh ? NAMDirectMeshPipeline.class : NAMDirectRenderPipeline.class new];
     state.device = device;
     state.label = desc.label;
     state->indirectCommands = desc.supportIndirectCommandBuffers;
@@ -328,6 +340,8 @@ static void directRecordDescribeRenderPipeline(id pipeline, char* out, size_t si
 static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor* desc,
                                                      const native::DirectShaderArchiveAccess& archive)
 {
+    if (desc.vertexFunction.functionType == MTLFunctionTypeMesh)   // makeDirectMeshPipeline makes those
+        throw std::invalid_argument("Direct vertex render shader has non-vertex function type");
     return makeRenderPipelineOfCount(device, desc, archive, 0);
 }
 @implementation NAMDirectRenderPipeline (Amplification)
@@ -516,6 +530,7 @@ static bool directVisibilityAccumulate(MTLRenderPassDescriptor* descriptor)
 }
 
 struct DirectTileState;   // DirectTile.inc
+struct DirectMeshState;   // DirectMesh.inc
 @interface NAMDirectRenderEncoder : NAMDirectEncoder <MTLRenderCommandEncoder> {
 @public
     // What a tile dispatch needs of the pass. The arena holds the textures.
@@ -527,6 +542,7 @@ struct DirectTileState;   // DirectTile.inc
     std::array<NSUInteger, 2> renderArea, tileSize;
     NSUInteger renderLayers, renderSamples;
     std::shared_ptr<DirectTileState> tile;   // from the first tile call on
+    std::shared_ptr<DirectMeshState> mesh;   // from the first mesh call on
     std::shared_ptr<piano_render_encoder> pass;
     std::shared_ptr<piano_render_pass_desc> deferredPass; // Two kilobytes, only for a pass whose store actions are open.
     NAMDirectBuffer* visibilityBuffer;
@@ -550,8 +566,8 @@ static void makeRenderPass(__unsafe_unretained NAMDirectCommandBuffer* commands,
     __unsafe_unretained id<MTLDevice> device = commands->_device;
     if (!descriptor)
         throw std::invalid_argument("unsupported Direct render pass feature: null descriptor");
-    if (directPeek(descriptor, @selector(rasterizationRateMap)))
-        throw std::invalid_argument("unsupported Direct render pass feature: rasterizationRateMap");
+    __unsafe_unretained NAMDirectRateMap* rateMap = (__bridge NAMDirectRateMap*)directPeek(descriptor, @selector(rasterizationRateMap));
+    verifyObject(rateMap, [NAMDirectRateMap class], device);
     if (descriptor.imageblockSampleLength)
         throw std::invalid_argument("unsupported Direct render pass feature: imageblockSampleLength");
     if (descriptor.threadgroupMemoryLength)
@@ -687,6 +703,16 @@ static void makeRenderPass(__unsafe_unretained NAMDirectCommandBuffer* commands,
             pass.sample_positions[i][0] = read[i].x;
             pass.sample_positions[i][1] = read[i].y;
         }
+    }
+    // The rates that a map asks for, where a pass can have them (DirectRateMap.inc).
+    if (rateMap && rateMap->_rates && pass.layers == 1 && pass.samples <= native::render::ShadingRates::max_samples &&
+        pass.width <= rateMap->_screen.width && pass.height <= rateMap->_screen.height) {
+        const auto view = [rateMap->_rates viewAt:0 length:rateMap->_rates.length];
+        pass.shading_rates = {rateMap->_rates->backing.get(), view.offset, view.length};
+        pass.rates_width = rateMap->_across;
+        pass.rates_height = rateMap->_down;
+        pass.rates_pitch = rateMap->_pitch;
+        hold(rateMap->_rates);
     }
     if (visibilityBuffer)
         hold(visibilityBuffer);
@@ -1071,9 +1097,10 @@ struct DirectDrawRecordedEntry : DirectRenderEntry {
     bool provokingVertexLast = false;
     const DirectAmplification* amplification = nullptr;
 };
+// Dispatches between two parts of the pass: a tile function's, or those of mesh draws that wait for the first part.
 struct DirectTileEntry : DirectRenderEntry {
     DirectTileEntry() : DirectRenderEntry(DirectRenderOp::Tile) {}
-    const DirectAddedPasses* work = nullptr;   // the encoder's DirectTileState has it
+    const DirectAddedPasses* work = nullptr;   // the encoder's DirectTileState or DirectMeshState has it
 };
 static_assert(std::is_trivially_destructible_v<DirectDrawIndexedEntry> &&
               std::is_trivially_destructible_v<DirectIndexedEntry>,
@@ -1085,6 +1112,8 @@ static void directReplayTile(const DirectTileEntry& entry, piano_render_encoder*
 static void directSplitPass(piano_render_encoder* encoder);
 static void directTileResource(NAMDirectRenderEncoder* encoder, id resource, MTLResourceUsage usage, bool heap);
 static void directSetTilePipeline(NAMDirectRenderEncoder* encoder, NAMDirectRenderPipeline* pipeline);
+static void directMeshResource(NAMDirectRenderEncoder* encoder, id resource, MTLResourceUsage usage, bool heap, MTLRenderStages stages);
+static void directTakeMesh(NAMDirectRenderEncoder* encoder, NAMDirectRenderEncoder* part);
 static void directReplayArgumentResources(piano_render_encoder* pass, NSArray<NSMutableSet*>* declared,
                                           DirectRenderDiagState& diag);
 static void directCountDrawLookups(DirectRenderDiagState& diag);
@@ -1119,6 +1148,11 @@ static bool directRestarts(uint8_t rule, MTLPrimitiveType primitive)
 - (void)setSampler:(id<MTLSamplerState>)sampler lodMinClamp:(float)min lodMaxClamp:(float)max
              index:(NSUInteger)index stage:(unsigned)stage __attribute__((objc_direct));
 - (const DirectAmplification*)recordedAmplification __attribute__((objc_direct));
+@end
+
+@interface NAMDirectRenderEncoder (Mesh)
+- (void)meshBarrierAfter:(MTLRenderStages)after;
+- (void)recordMeshWork;
 @end
 
 @implementation NAMDirectRenderEncoder {
@@ -1983,6 +2017,14 @@ static DirectScissorEntry directScissor(const MTLScissorRect& rect)
     }
     if (!scope)
         return;
+    constexpr MTLRenderStages meshStages = MTLRenderStageObject | MTLRenderStageMesh;
+    if (before & meshStages)
+        [self meshBarrierAfter:after];
+    // The dispatches of the object and mesh functions are never in the same part of the pass as a draw they order with.
+    after &= ~meshStages;
+    before &= ~meshStages;
+    if (!after || !before)
+        return;
     if (auto* arena = [self recordArena]) {
         auto* entry = arena->make<DirectBarrierEntry>();
         entry->scope = scope;
@@ -2371,6 +2413,7 @@ static bool directIndexBaseVertexFits(NSInteger base)
     NSArray<NSMutableSet*>* declared = lookups && !self.ended ? directDeclaredResources(self) : nil;
     if (![self finish])
         return;
+    [self recordMeshWork];
     auto deferred = std::move(deferredPass);
     auto visibility = visibilityBuffer;
     const bool accumulate = visibilityAccumulate;
@@ -2379,6 +2422,7 @@ static bool directIndexBaseVertexFits(NSInteger base)
     auto arena = std::move(_arena);   // the replay's entries live as long as this task
     __unsafe_unretained NAMDirectRenderPipeline* lastPipeline = _state.pipeline.now.pipeline;
     auto tiles = std::move(tile);     // and the work of its tile dispatches
+    auto meshes = std::move(mesh);    // and of its mesh draws
     const bool diagnosed = std::exchange(_diagnosed, false);
     gDirectRenderEncoders.fetch_add(1, std::memory_order_relaxed);
     gDirectRenderEntries.fetch_add(std::exchange(_entries, 0u), std::memory_order_relaxed);
@@ -2397,6 +2441,7 @@ static bool directIndexBaseVertexFits(NSInteger base)
     [commands endRenderEncoder:^{
         (void)arena;
         (void)tiles;
+        (void)meshes;
         DirectRenderDiagState diagState;
         diagState.recordId = recordId;
         DirectRenderDiagState* diag = diagnosed ? &diagState : nullptr;

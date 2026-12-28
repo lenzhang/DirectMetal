@@ -736,7 +736,9 @@ static void directCountDrawLookups(DirectRenderDiagState& diag)
     const DirectRange range = [resource isKindOfClass:NAMDirectResource.class]
         ? [(NAMDirectResource*)resource directRange]
         : directHeapRange(resource);
-    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);
+    // The textures of a sparse heap lie outside it.
+    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range) ||
+                      (directIsHeap(resource) && ((id<MTLHeap>)resource).type == MTLHeapTypeSparse);
     NSArray<NSMutableSet*>* declared = directDeclaredResources(self);
     if (stages & MTLRenderStageVertex) [declared[0] addObject:resource];
     if (stages & MTLRenderStageFragment) [declared[1] addObject:resource];
@@ -755,6 +757,8 @@ static void directCountDrawLookups(DirectRenderDiagState& diag)
         directRecordOp(_recordId, "use", {directRecObject(resource), directRecValue(usage)});
     if (stages & MTLRenderStageTile)
         directTileResource(self, resource, usage, false);
+    if (stages & (MTLRenderStageObject | MTLRenderStageMesh))
+        directMeshResource(self, resource, usage, false, stages);
     [self declareIndirect:resource usage:usage stages:stages];
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
@@ -773,6 +777,8 @@ static void directCountDrawLookups(DirectRenderDiagState& diag)
         directRecordOp(_recordId, "useheap", {directRecObject(heap)});
     if (stages & MTLRenderStageTile)
         directTileResource(self, heap, MTLResourceUsageWrite, true);
+    if (stages & (MTLRenderStageObject | MTLRenderStageMesh))
+        directMeshResource(self, heap, MTLResourceUsageWrite, true, stages);
     [self declareIndirect:heap usage:MTLResourceUsageWrite stages:stages];
 }
 - (void)useHeap:(id<MTLHeap>)heap

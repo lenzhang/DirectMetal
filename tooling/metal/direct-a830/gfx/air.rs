@@ -11,14 +11,14 @@ pub(crate) mod library_cache {
 use metal2vulkan::{
     Budget,
     device::{
-        ApiVersion, Device, DeviceDescription, DevicePolicy, FormatProperties, HandleDomain, VkExtension, VkFeature,
+        ApiVersion, Device, DeviceDescription, DevicePolicy, FormatProperties, HandleDomain, ResidencyPolicy, VkExtension, VkFeature,
     },
     library::{Function, FunctionStage, Library},
     metal::{DataType, PatchType, PixelFormat, TessellationControlPointIndexType, TessellationFactorStepFunction,
             TessellationPartitionMode, VertexFormat, VertexStepFunction, Winding, vertex::vk_vertex_format},
     pipeline::{
         BindingSource, BufferForm, BufferKind, ColorAttachmentDescriptor, FunctionDescriptor,
-        HandleClass, ImageAccess, LoweringInputs, PatchDomain, PipelineInterface, PipelineLayout,
+        HandleClass, ImageAccess, LoweringInputs, MeshPipelineDescriptor, PatchDomain, PipelineInterface, PipelineLayout,
         PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor, SamplerRef, SlotInterface,
         SpecKey, Stage, StageModule, StageSource, SyntheticBinding, TessellationDescriptor, VertexAttributeDescriptor,
         VertexBufferLayoutDescriptor, VertexDescriptor, VertexFetch, VertexFetchProjection, VertexStride,
@@ -31,6 +31,7 @@ use metal2vulkan::{
 pub(crate) fn device_policy() -> DevicePolicy {
     let mut policy = DevicePolicy::UNTRUSTED;
     policy.handle_domain = HandleDomain::SlottedTable;
+    policy.residency = ResidencyPolicy::Device;
     policy
 }
 
@@ -168,12 +169,12 @@ const STAGE_COUNT: usize = 4; // GFX_STAGE_COUNT: vertex, fragment, patch vertex
 type Consumer = unsafe extern "C" fn(*mut c_void, *const *const AirStage) -> i32;
 
 fn device() -> Result<Device, String> {
-    pipeline_device(false)
+    pipeline_device(false, false)
 }
 
 // The device of one pipeline. A patch pipeline's has push range for the control stage as well, and
 // subgroups in the evaluation stage.
-fn pipeline_device(patch: bool) -> Result<Device, String> {
+fn pipeline_device(patch: bool, mesh: bool) -> Result<Device, String> {
     let mut desc = DeviceDescription::new(ApiVersion::V1_2);
     desc.features.extend([
         VkFeature::IndependentBlend,
@@ -196,6 +197,7 @@ fn pipeline_device(patch: bool) -> Result<Device, String> {
         VkFeature::ImageCubeArray,
         // min_lod_clamp() of a sample call, as the compute profile: ir3 has the operand (nir_tex_src_min_lod).
         VkFeature::ShaderResourceMinLod,
+        VkFeature::ShaderResourceResidency,
         // Vertex buffer state and bounds are supplied by the direct VFD caller.
         VkFeature::RobustBufferAccess,
         VkFeature::SampleRateShading,
@@ -456,7 +458,53 @@ fn pipeline_device(patch: bool) -> Result<Device, String> {
             F::empty(),
         ),
     );
+    if mesh {
+        // The mesh function in the vertex function's place is a compute function. Only the vertex stage that
+        // draws its records is kept, so what the compute compiler offers it is added to the graphics stages'.
+        let compute = crate::compute::compute_description(false, crate::compute::ComputeCaps::UNSIZED, false);
+        desc.features.extend(compute.features);
+        desc.extensions.extend(compute.extensions);
+        desc.subgroup.supported_stages |= vk::ShaderStageFlags::COMPUTE;
+        let (limits, from) = (&mut desc.limits, &compute.limits);
+        limits.max_compute_work_group_size = from.max_compute_work_group_size;
+        limits.max_compute_work_group_count = from.max_compute_work_group_count;
+        limits.max_compute_work_group_invocations = from.max_compute_work_group_invocations;
+        limits.max_compute_shared_memory_size = from.max_compute_shared_memory_size;
+        limits.max_descriptor_set_update_after_bind_storage_images = heap;
+        limits.max_per_stage_descriptor_update_after_bind_storage_images = heap;
+        limits.max_per_stage_descriptor_storage_images = from.max_per_stage_descriptor_storage_images;
+        limits.max_descriptor_set_storage_images = 2 * from.max_descriptor_set_storage_images;
+        limits.max_per_stage_descriptor_storage_buffers = from.max_per_stage_descriptor_storage_buffers;
+        limits.max_descriptor_set_storage_buffers = 2 * from.max_descriptor_set_storage_buffers;
+        limits.max_descriptor_set_update_after_bind_storage_buffers = 2 * from.max_descriptor_set_storage_buffers;
+        limits.max_per_stage_descriptor_update_after_bind_storage_buffers = from.max_per_stage_descriptor_storage_buffers;
+        limits.max_texel_buffer_elements = limits.max_texel_buffer_elements.max(from.max_texel_buffer_elements);
+        for (format, offered) in compute.formats.formats {
+            let known = desc.formats.formats.entry(format)
+                .or_insert_with(|| FormatProperties::from_legacy(F::empty(), F::empty(), F::empty()));
+            known.linear_tiling |= offered.linear_tiling;
+            known.optimal_tiling |= offered.optimal_tiling;
+            known.buffer |= offered.buffer;
+        }
+    }
     Device::new(desc, device_policy()).map_err(|error| error.to_string())
+}
+
+// The mesh render pipeline of a descriptor whose vertex function is a mesh function. An object function changes
+// nothing here: the records depend on the mesh function's outputs alone (link/mesh.rs).
+fn mesh_descriptor(d: &RenderPipelineDescriptor) -> MeshPipelineDescriptor {
+    let mut mesh = MeshPipelineDescriptor::new(d.vertex.clone());
+    mesh.fragment = d.fragment.clone();
+    mesh.color_attachments = d.color_attachments.clone();
+    mesh.depth_format = d.depth_format;
+    mesh.raster_sample_count = d.raster_sample_count;
+    mesh
+}
+
+fn compile_drawing(
+    device: &Device, d: &RenderPipelineDescriptor, mesh: bool, budget: &Budget,
+) -> Result<RenderPipeline, metal2vulkan::error::Error> {
+    if mesh { device.compile_mesh_pipeline(&mesh_descriptor(d), budget) } else { device.compile_render_pipeline(d, budget) }
 }
 
 fn library(bytes: &[u8]) -> Result<Library, String> {
@@ -695,6 +743,40 @@ impl<'a> Translation<'a> {
             push_base: 0,
             tail_buffers: 0,
         })
+    }
+
+    // The vertex stage the translator makes to draw a mesh function's records. Its two bindings are the draw's
+    // records and work buffer, at the slots the mesh function writes them through (air/air.rs).
+    fn records_stage(pipeline: &RenderPipeline, stage: &'a StageModule) -> Result<Self, String> {
+        let mut result = Self::empty(stage, 0, 1)?;
+        result.no_memory_writes = 1;
+        for set in &pipeline.layout.sets {
+            for binding in set.bindings.iter().filter(|b| b.stages.contains(stage.stage.into())) {
+                let buffer = match binding.source {
+                    BindingSource::Synthetic { binding: SyntheticBinding::MeshRecords, .. } =>
+                        crate::compute::MESH_RECORDS_SLOT,
+                    BindingSource::Synthetic { binding: SyntheticBinding::MeshWork, .. } =>
+                        crate::compute::MESH_WORK_SLOT,
+                    other => return Err(format!("unsupported records stage resource {other:?}")),
+                };
+                result.bindings |= 1 << buffer;
+                result.resources.push(Resource {
+                    set: set.set,
+                    binding: binding.binding,
+                    kind: BUFFER,
+                    buffer,
+                    texture: UNUSED,
+                    sampler: UNUSED,
+                    sampler_word: 0,
+                    heap_index: UNUSED,
+                    min_lod: 0.0,
+                    max_lod: 0.0,
+                    lod_bias: 0.0,
+                    anisotropy: 1,
+                });
+            }
+        }
+        Ok(result)
     }
 
     // The stages the translator makes for a patch pipeline. Neither has a binding of the encoder's:
@@ -953,7 +1035,8 @@ impl<'a> Translation<'a> {
             let value = match spec.key {
                 SpecKey::SampleCount => u64::from(samples),
                 SpecKey::AmplificationCount => u64::from(self.amplification.max(1)),
-                SpecKey::RangeAtBindOffset(_) | SpecKey::Presence(_) => 1,
+                // The GPU says of any texture, sparse or not, whether a texel has memory.
+                SpecKey::RangeAtBindOffset(_) | SpecKey::Presence(_) | SpecKey::SparseTexture(_) => 1,
                 _ => spec.default,
             };
             self.spec.push(Spec {
@@ -1053,7 +1136,9 @@ fn consume_pipeline(
 ) -> Result<i32, String> {
     let (patch, rest) = match pipeline.graphics.tessellation {
         Some(_) => pipeline.stages.split_at_checked(2).ok_or("patch pipeline without its two patch stages")?,
-        None => pipeline.stages.split_at(0),
+        // The mesh function's own module runs in the compute engine: what follows it draws.
+        None => (&pipeline.stages[..0], &pipeline.stages[pipeline.stages.iter()
+            .rposition(|stage| stage.stage == vk::ShaderStage::COMPUTE).map_or(0, |mesh| mesh + 1)..]),
     };
     let amplification = options.amplification_count;
     let (vertex, fragment) = match (has_fragment, rest) {
@@ -1061,7 +1146,11 @@ fn consume_pipeline(
         (false, [vertex]) => (vertex, None),
         _ => return Err("direct render requires linked vertex and fragment stages".into()),
     };
-    let vertex = vertex_translation(pipeline, vertex, vertex_bytes, options.samples, amplification)?;
+    let vertex = if pipeline.graphics.mesh_records.is_some() {
+        Translation::records_stage(pipeline, vertex)?
+    } else {
+        vertex_translation(pipeline, vertex, vertex_bytes, options.samples, amplification)?
+    };
     let fragment = fragment
         .map(|stage| Translation::new(pipeline, stage, Stage::Fragment, options.samples, amplification))
         .transpose()?;
@@ -1111,12 +1200,14 @@ fn translate(
     let vs = library(vs)?
         .function(vertex)
         .map_err(|error| error.to_string())?;
-    if vs.info().stage != FunctionStage::Vertex {
+    let mesh = vs.info().stage == FunctionStage::Mesh;
+    if !mesh && vs.info().stage != FunctionStage::Vertex {
         return Err("expected a vertex entry".into());
     }
-    let patch = patch_state(&vs, options, &budget)?;
+    let patch = if mesh { None } else { patch_state(&vs, options, &budget)? };
     let attributes = match &patch {
         Some((_, layout)) => layout.clone(),
+        None if mesh => VertexDescriptor::new(),
         None => vertex_descriptor(&vs, &budget)?,
     };
     let mut descriptor =
@@ -1150,8 +1241,7 @@ fn translate(
     descriptor.raster_sample_count = options.samples;
     // Above 1 the pipeline is a multiview pipeline: link checks the feature and the view limit.
     descriptor.max_vertex_amplification_count = options.amplification_max.max(1);
-    let pipeline = pipeline_device(patch.is_some())?
-        .compile_render_pipeline(&descriptor, &budget)
+    let pipeline = compile_drawing(&pipeline_device(patch.is_some(), mesh)?, &descriptor, mesh, &budget)
         .map_err(|error| error.to_string())?;
     consume_pipeline(&pipeline, vs_bytes, fs.is_some(), options, consume)
 }

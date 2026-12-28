@@ -183,6 +183,14 @@ patches=(
   # fix-mlx-qmm-prefill-1227: a copy known to a multiple of two bytes (MLX's block loaders: a vector of
   # bfloats, align 2) goes by halves, not by bytes.
   "$here/air/0086-translator-copies-by-halves.patch"
+  # Object and mesh functions (1228): each is a compute pipeline of its own here, with a kernel's push window.
+  # Only functions compiled so change, and no released build has any: the semantics version stays.
+  "$here/air/0087-translator-mesh-function-own-push-window.patch"
+  # Shader residency queries (1228): the A830 answers sparse_color::resident() itself, page by page.
+  "$here/air/0088-translator-residency-of-the-device.patch"
+  # patch_control_point<T>::size() in debug libraries and functions not inlined (1228): the patch attribute's number.
+  # Such functions were refused, so no key changes meaning: the semantics version stays.
+  "$here/air/0089-translator-number-of-control-points.patch"
   # Weather's particle pass (1225): an argument buffer's texture, sampler or function table is one row's
   # read, not a 16-step search (HandleDomain::SlottedTable; HandleTable.hpp makes the IDs and the rows).
   # Kept last.
@@ -265,7 +273,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1962 leaves out the lockstep barriers of addresses that tell a loop's turns by remainder (0085).
   # 1963 adds 0083 (system shader operations: refusals become translations).
   # 1964 copies by halves where both places are known to a multiple of two (0086).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1964;/' \
+  # 1965 asks the device for the residency a function reads (0088).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1965;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

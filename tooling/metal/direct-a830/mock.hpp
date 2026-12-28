@@ -14,6 +14,17 @@ struct MockAddress {
     uint64_t handle, offset;
 };
 
+// What BoBind gave a page of a sparse object. The mock keeps a bound page's bytes in the sparse object and gives them back to the
+// memory when the page loses it, so a page that two addresses share is not modelled.
+struct MockPage {
+    uint64_t memory = 0; // The object's handle; zero without one.
+    uint32_t page = 0;
+    bool operator==(const MockPage&) const = default;
+};
+// Of an object of make_mock()'s transport: empty unless it is sparse.
+std::vector<MockPage> mock_bindings(Transport& mock, uint64_t handle);
+std::span<std::byte> mock_bytes(Transport& mock, uint64_t handle);
+
 inline MockLayout copy_layout(DMLayout layout, uint64_t submission = 0,
                               MockStage stage = MockStage::compute, uint32_t set = UINT32_MAX,
                               uint32_t bind = UINT32_MAX, uint64_t generation = 0)

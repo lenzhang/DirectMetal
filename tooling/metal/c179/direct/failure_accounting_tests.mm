@@ -707,6 +707,7 @@ struct HybridMockHarness {
             },
             .window_bytes = va_size,
             .ledger = &ledger,
+            .sparse = false,
         });
         uint64_t base = 0, bytes = 0;
         require(native_adreno_direct_partition(va_start, va_size, 16384, &base, &bytes), "partition");
@@ -1491,6 +1492,7 @@ struct PureMockBackend {
             .raytracing = false,
             .window_bytes = vaSize,
             .ledger = &ledger,
+            .sparse = false,   // a kernel before sparse objects, which refuses a sparse heap
         }));
         NativeAdrenoAbiDeviceInfo info{};
         piano::a830::IovaWindow upper{};
@@ -1874,8 +1876,7 @@ static void testPureDirectPaths(NSData *vectorAddAir)
     {
         const uint64_t baseFallthrough = failure_count(FailureReason::selector_fallthrough);
         // This factory has a protocol signature and no Direct implementation.
-        auto *descriptor = [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(8, 8, 1)];
-        require(![device newRasterizationRateMapWithDescriptor:descriptor], "missing device factory did not return nil");
+        require(![device newIOCommandQueueWithDescriptor:[MTLIOCommandQueueDescriptor new] error:nil], "missing device factory did not return nil");
         require(failure_count(FailureReason::selector_fallthrough) == baseFallthrough + 1, "device forwardInvocation not counted once");
         NAMDirectObject *object = [NAMDirectObject new];
         NSInvocation *invocation = [NSInvocation invocationWithMethodSignature:

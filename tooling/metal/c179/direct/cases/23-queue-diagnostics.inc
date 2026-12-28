@@ -99,19 +99,18 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     auto* buffer = [queue commandBufferWithDescriptor:policy];
     require(buffer && buffer.retainedReferences, "descriptor default must retain references");
     auto* encoder = [buffer renderCommandEncoderWithDescriptor:renderPass(texture)];
-    MTLDrawPrimitivesIndirectArguments args{3, 1, 0, 0};
-    auto* indirect = [queue.device newBufferWithBytes:&args length:sizeof(args) options:shared];
-    require(encoder && indirect, "create the labeled render fixtures");
+    require(encoder, "create the labeled render fixtures");
     encoder.label = @"dm11 nested";
     [encoder pushDebugGroup:@"A"];
     [encoder pushDebugGroup:@"B"];
     [encoder popDebugGroup];
-    // A draw the encoder does not answer (the mesh indirect draw; the plain indirect draws
-    // are dm-114's).
-    const SEL invalid = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
-    require(![encoder respondsToSelector:invalid], "the mesh indirect draw must enter selector forwarding");
-    [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
-            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    // A command the encoder does not answer.
+    const SEL invalid = sel_registerName("dispatchThreadsPerTile:withCondition:");
+    const auto missing = [&](id target) {
+        ((void (*)(id, SEL, MTLSize, NSInteger))objc_msgSend)(target, invalid, MTLSizeMake(8, 8, 1), 0);
+    };
+    require(![encoder respondsToSelector:invalid], "the conditional tile dispatch must enter selector forwarding");
+    missing(encoder);
     [encoder endEncoding];
     [buffer commit];
     [buffer waitUntilCompleted];
@@ -138,8 +137,7 @@ void descriptorCreditsAndLabels(id<MTLDevice> device)
     // The report carries the groups still open on the encoder: Z stays open here,
     // exactly as A stays open on the first buffer (the popped B is not reported).
     [nextEncoder pushDebugGroup:@"Z"];
-    [nextEncoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
-            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    missing(nextEncoder);
     [nextEncoder endEncoding];
     [next commit];
     [next waitUntilCompleted];

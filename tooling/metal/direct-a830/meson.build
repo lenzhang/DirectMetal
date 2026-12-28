@@ -565,6 +565,19 @@ if glslang.found()
     suite : 'piano-direct-a830')
 endif
 
+# Object and mesh functions (macOS 13): two kernels, the scan between them, and a vertex stage.
+piano_mesh_air = custom_target('mesh_functions.air', input : 'tests/mesh-functions/mesh.metal', output : 'mesh_functions.air',
+  command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+piano_mesh_library = custom_target('mesh_functions.library', input : piano_mesh_air, output : 'mesh_functions.library',
+  command : [xcrun, '-sdk', 'macosx', 'metallib', '@INPUT@', '-o', '@OUTPUT@'])
+piano_mesh_tests = executable('piano-direct-mesh-tests',
+  ['tests/mesh-functions/mesh_tests.cpp', 'render/DirectRenderMock.cpp', 'render/DirectPatchModel.cpp', freedreno_xml_header_files],
+  include_directories : piano_inc,
+  dependencies : [idep_nir, idep_mesautil, idep_libfreedreno_common, idep_libir3decode],
+  link_with : piano_direct_test,
+  override_options : piano_cpp)
+test('mesh-functions', piano_mesh_tests, args : [piano_mesh_library], suite : 'piano-direct-a830')
+
 alias_target('piano-direct-a830', [piano_direct_client, piano_target_library, piano_runner, piano_rt_runner, piano_rt_metal, piano_bvh_metal,
                                    piano_gfx_isa_dump] + piano_fixtures + piano_metal_fixtures)
 
@@ -822,6 +835,12 @@ if glslang.found()
     command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
                '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
   test('ir3-uub-imul-urem', piano_ir3_tests, args : ['uub-imul-urem', uub_imul_urem_air],
+    suite : 'piano-direct-a830')
+  residency_air = custom_target('ir3-residency.air',
+    input : 'kernels/ir3-residency.metal', output : 'ir3-residency.air',
+    command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
+               '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+  test('ir3-residency', piano_ir3_tests, args : ['residency', residency_air],
     suite : 'piano-direct-a830')
 endif
 

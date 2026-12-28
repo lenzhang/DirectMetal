@@ -7,6 +7,8 @@
 #include "tex/FormatCaps.hpp"
 #include "rop/DirectClear.hpp"
 
+static bool directSparseSupported() { return true; }   // of a kernel that has sparse objects
+
 @interface Answers : NSObject
 @end
 @implementation Answers
@@ -31,7 +33,7 @@ int main()
         assert(![device supportsFamily:MTLGPUFamilyApple4] && [device supportsFeatureSet:(MTLFeatureSet)9]);
         assert(![device supportsFeatureSet:(MTLFeatureSet)11]);
         assert(answers("supportsMTL4CommandQueue") && !answers("supportsTileShaders") &&
-               !answers("supportsMeshShaders") && !answers("supportsSparseTextures") &&
+               answers("supportsMeshShaders") && answers("supportsSparseTextures") &&
                !answers("supportsAtomicWaitNotify") && !answers("supportsSIMDGroupParallelForwardProgress") &&
                !answers("supportsFP8") && !answers("supportsTextureMultifetch"));
 

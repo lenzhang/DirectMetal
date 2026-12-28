@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Build the standalone DirectMetal arm64e pack."""
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
 import re
 import runpy
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -49,7 +49,7 @@ def metal_bundle(abi):
 def pack_filename(name, version):
     if name not in PACK_ABI or not isinstance(version, str) or not NAME.fullmatch(version) or not version.strip('.'):
         raise Bad('bad pack name or version')
-    return f'{name}-{version}-arm64e.tar.zst'
+    return f'{name}-{version}-arm64e.tar.gz'
 
 
 def check_pack(manifest, name, running=None):
@@ -92,17 +92,16 @@ def check_pack(manifest, name, running=None):
 
 
 def write_archive(items, dest):
-    # Match the updater's deterministic member order, modes and ownership.
-    archive = dest.with_suffix('')
-    with tarfile.open(archive, 'w') as tar:
-        for relative, path, mode in items:
-            info = tarfile.TarInfo(relative)
-            info.uname = info.gname = 'root'
-            info.mode = mode
-            info.size = path.stat().st_size
-            with path.open('rb') as stream:
-                tar.addfile(info, stream)
-    subprocess.run(['zstd', '-q', '-15', '--threads=0', '-f', archive, '-o', dest], check=True)
+    # Match the updater's deterministic member order, modes and ownership without external zstd.
+    with dest.open('wb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode='w') as tar:
+            for relative, path, mode in items:
+                info = tarfile.TarInfo(relative)
+                info.uname = info.gname = 'root'
+                info.mode = mode
+                info.size = path.stat().st_size
+                with path.open('rb') as stream:
+                    tar.addfile(info, stream)
 
 
 def tree(folder):
@@ -179,8 +178,6 @@ def main():
     parser.add_argument('--metal', required=True, type=Path, help='signed NativeAdrenoMetal*.bundle')
     parser.add_argument('--shaders', type=Path, help='built .metallib overrides')
     args = parser.parse_args()
-    if not shutil.which('zstd'):
-        parser.error('zstd is required to build .tar.zst packs')
     args.dist.mkdir(parents=True, exist_ok=True)
     plugin = runpy.run_path(str(REPO / 'tooling/k27/plugin-name.py'))
     abi, selector, _, _ = plugin['definition'](REPO / 'package/PianoA830/adreno830/NativeAdrenoABI.h')

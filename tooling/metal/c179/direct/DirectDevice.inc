@@ -71,6 +71,24 @@ static auto directSampledEncoder(NAMDirectCommandBuffer* commands, Open&& open, 
     return directSampledEncoder(self, [&] { return [self blitCommandEncoder]; },
                                 [&] { return directBlitPassSampling(descriptor, self.device); });
 }
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder
+{
+    if (!directSparseSupported()) {
+        failLostDirectCommand(self, _cmd);
+        return nil;
+    }
+    if (![self beginEncoder])
+        return nil;
+    auto* encoder = [NAMDirectResourceStateEncoder new];
+    encoder.device = self.device;
+    encoder.commandBuffer = self;
+    return encoder;
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor*)descriptor
+{
+    return directSampledEncoder(self, [&] { return [self resourceStateCommandEncoder]; },
+                                [&] { return directResourceStatePassSampling(descriptor, self.device); });
+}
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor*)descriptor
 {
     __unsafe_unretained MTLRenderPassDescriptor* const requested = descriptor;
@@ -538,12 +556,17 @@ private:
     std::shared_ptr<DirectHeapRanges> ranges;
     std::once_flag computeOnce;
     native::Buffer computeRoot;
+    std::shared_ptr<DirectSparseMemory> sparse;   // the same memory in tiles
 }
 @property(nonatomic,strong) MTLHeapDescriptor* descriptor;
 @end
 
 // A protocol question costs thousands of instructions, for each texture an encoder declares.
 static bool directIsHeap(id object) { return [object isKindOfClass:NAMDirectHeap.class]; }
+static std::shared_ptr<DirectSparseMemory> directSparseMemory(id<MTLHeap> heap)
+{
+    return directIsHeap(heap) ? ((NAMDirectHeap*)heap)->sparse : nullptr;
+}
 
 static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
 {
@@ -557,6 +580,9 @@ static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view)
         }
     });
     const auto& range = render::unwrap(view.get());
+    // The addresses of a sparse heap's texture are its own, not the heap's.
+    if (h.type == MTLHeapTypeSparse && view != h->backing)
+        return range.compute_binding(*state.backend->compute);
     // Automatic heaps do not expose heapOffset. Use the actual placement
     // and keep this render view (including its lease) until retirement.
     return h->computeRoot.borrowed_view(range.gpu_address() - h->computeRoot.gpu_address(), range.size(), view);
@@ -613,13 +639,27 @@ static NAMDirectBuffer* directHeapBuffer(id<MTLHeap> heap)
 - (uint64_t)gpuAddress { return backing ? render::unwrap(backing.get()).gpu_address() : 0; }
 - (uint64_t)memoryPoolId { return 0; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
-- (NSUInteger)usedSize { std::lock_guard lock(ranges->mutex); return ranges->used; }
+- (NSUInteger)freeTileBytes
+{
+    std::lock_guard lock(directSparseLock());
+    sparse->collect();
+    return sparse->free.size() * sparse->tileBytes;
+}
+- (NSUInteger)usedSize
+{
+    if (self.type == MTLHeapTypeSparse)
+        return self.size - self.freeTileBytes;
+    std::lock_guard lock(ranges->mutex);
+    return ranges->used;
+}
 - (NSUInteger)currentAllocatedSize { return render::unwrap(backing.get()).size(); }
 - (NSUInteger)allocatedSize { return self.currentAllocatedSize; }
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
     if (alignment && !std::has_single_bit(alignment))
         return 0;
+    if (self.type == MTLHeapTypeSparse)
+        return self.freeTileBytes;
     std::lock_guard lock(ranges->mutex);
     NSUInteger available = 0;
     ranges->visitFree(self.size, std::max(NSUInteger(1), alignment), [&](NSUInteger, NSUInteger bytes) {
@@ -670,7 +710,8 @@ static NAMDirectBuffer* directHeapBuffer(id<MTLHeap> heap)
         *doesNotFit = false;
     if (heapFull)
         *heapFull = false;
-    if (!allocation.size || bool(placement) != (self.type == MTLHeapTypePlacement))
+    // The tiles of a sparse heap are for textures, and only once they are mapped.
+    if (!allocation.size || self.type == MTLHeapTypeSparse || bool(placement) != (self.type == MTLHeapTypePlacement))
         return {};
     auto lease = std::make_shared<DirectHeapLease>();
     lease->resource = resource;
@@ -1039,6 +1080,16 @@ static NAMDirectBuffer* directHeapBuffer(id<MTLHeap> heap)
     const bool memoryless = desc.storageMode == MTLStorageModeMemoryless;
     if (memoryless ? bool(placement) : ![self matchesOptions:desc.resourceOptions])
         return refuse("Direct heap texture options do not match the heap");
+    if (self.type == MTLHeapTypeSparse) {
+        if (memoryless || directAttachmentStorage(desc, format->texture).value_or(format->texture) != format->texture)
+            return refuse("a texture of this pixel format or type cannot be sparse");
+        auto* texture = directSparseTexture(self.device, desc, format->texture, uint32_t(sparse->tileBytes), cause);
+        if (!texture)
+            return refuse(cause);
+        texture.heap = self;
+        texture->_sparse->heap = sparse;
+        return texture;
+    }
     auto prepared = directHeapTextureLayout(desc, format->texture, cause);
     if (!prepared)
         return refuse(cause);
@@ -1158,11 +1209,12 @@ static native::DirectShaderArchiveAccess directPipelineArchive(id<MTLDevice> dev
 }
 
 static NAMDirectComputePipeline* makeDirectComputePipeline(id<MTLDevice> device,
-    MTLComputePipelineDescriptor* descriptor, const native::DirectShaderArchiveAccess& archive, NSData* tileInputs)
+    MTLComputePipelineDescriptor* descriptor, const native::DirectShaderArchiveAccess& archive, NSData* tileInputs,
+    MTLFunctionType type, NSData* meshInputs)
 {
     auto* function = descriptor.computeFunction;
     verifyObject((NAMDirectObject*)function, NAMDirectFunction.class, device);
-    if (!function || function.functionType != MTLFunctionTypeKernel)
+    if (!function || function.functionType != type)
         throw std::invalid_argument("unsupported Direct compute pipeline descriptor");
     MTLLinkedFunctions* links = descriptor.linkedFunctions;
     for (NSArray* list in @[links.functions ?: @[], links.privateFunctions ?: @[], links.binaryFunctions ?: @[]])
@@ -1180,6 +1232,7 @@ static NAMDirectComputePipeline* makeDirectComputePipeline(id<MTLDevice> device,
     pipeline.preloadedLibraries = descriptor.preloadedLibraries;
     pipeline.label = descriptor.label;
     pipeline.tileInputs = tileInputs;
+    pipeline.meshInputs = meshInputs;
     [pipeline queryInfoWithMaxThreads:uint32_t(std::min<NSUInteger>(
         descriptor.maxTotalThreadsPerThreadgroup, UINT32_MAX)) archive:archive];
     return pipeline;
@@ -1211,6 +1264,97 @@ static NAMDirectTilePipeline* makeDirectTilePipeline(id<MTLDevice> device, MTLTi
     pipeline->tileFunction = YES;
     pipeline->vertexName = pipeline->fragmentName = @"none";
     pipeline->kernel = makeDirectComputePipeline(device, kernel, archive, [NSData dataWithBytes:inputs.data() length:sizeof(inputs)]);
+    return pipeline;
+}
+
+// An object or mesh function as the kernel that runs it.
+static NAMDirectComputePipeline* makeDirectMeshKernel(id<MTLDevice> device, id<MTLFunction> function, MTLFunctionType type,
+    NSUInteger most, MTLSize required, MTLLinkedFunctions* links, NSData* inputs, const native::DirectShaderArchiveAccess& archive,
+    NSArray<NAMDirectArgument*>* __strong* entries)
+{
+    auto* kernel = [MTLComputePipelineDescriptor new];
+    kernel.computeFunction = function;
+    kernel.maxTotalThreadsPerThreadgroup = most ?: required.width * required.height * required.depth;
+    kernel.linkedFunctions = links;
+    auto* pipeline = makeDirectComputePipeline(device, kernel, archive, nil, type, inputs);
+    *entries = directComputePipelineReflection(kernel).entries;
+    for (NAMDirectArgument* entry in *entries) {
+        const auto& binding = entry->binding;
+        for (const auto own : {native::mesh_records_slot, native::mesh_work_slot})
+            if (binding.used && binding.type == uint32_t(MTLArgumentTypeBuffer) && own >= binding.index &&
+                own < binding.index + std::max<size_t>(binding.array_length, 1))
+                throw std::invalid_argument("an object or mesh function that uses buffer " + std::to_string(own) +
+                                            " is not implemented");
+    }
+    directReadOnlySlots(*entries, pipeline->readOnlyBuffers, pipeline->readOnlyTextures);
+    pipeline.argumentHandles = directArgumentHandles(*entries);
+    return pipeline;
+}
+
+static NAMDirectMeshPipeline* makeDirectMeshPipeline(id<MTLDevice> device, MTLMeshRenderPipelineDescriptor* descriptor,
+                                                     const native::DirectShaderArchiveAccess& archive,
+                                                     NAMDirectRenderReflection* __strong* reflection)
+{
+    if (!descriptor)
+        throw std::invalid_argument("missing Direct mesh pipeline descriptor");
+    if (descriptor.meshFunction.functionType != MTLFunctionTypeMesh)
+        throw std::invalid_argument("Direct mesh pipeline has no mesh function");
+    // Every amplification would need the mesh function's dispatches again.
+    if (descriptor.maxVertexAmplificationCount > 1)
+        throw std::invalid_argument("unsupported vertex amplification of a Direct mesh pipeline");
+    auto* entries = [NAMDirectRenderReflection new];
+    entries.vertexEntries = @[];
+    MTLSize objectThreads = MTLSizeMake(0, 0, 0), meshThreads = objectThreads;
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        objectThreads = descriptor.requiredThreadsPerObjectThreadgroup;
+        meshThreads = descriptor.requiredThreadsPerMeshThreadgroup;
+    }
+    NAMDirectComputePipeline* object = nil;
+    NSData* payload = nil;
+    __strong NSArray<NAMDirectArgument*>* found = nil;
+    if (descriptor.objectFunction) {
+        object = makeDirectMeshKernel(device, descriptor.objectFunction, MTLFunctionTypeObject,
+                                      descriptor.maxTotalThreadsPerObjectThreadgroup, objectThreads,
+                                      descriptor.objectLinkedFunctions, nil, archive, &found);
+        entries.objectEntries = found;
+        const uint32_t bytes = object.computeInfo.payload_bytes;
+        payload = [NSData dataWithBytes:&bytes length:sizeof(bytes)];
+    }
+    auto* mesh = makeDirectMeshKernel(device, descriptor.meshFunction, MTLFunctionTypeMesh,
+                                      descriptor.maxTotalThreadsPerMeshThreadgroup, meshThreads,
+                                      descriptor.meshLinkedFunctions, payload, archive, &found);
+    entries.meshEntries = found;
+
+    auto* drawing = [MTLRenderPipelineDescriptor new];
+    if (descriptor.label)   // the framework asserts on nil
+        drawing.label = descriptor.label;
+    drawing.vertexFunction = descriptor.meshFunction;
+    drawing.fragmentFunction = descriptor.fragmentFunction;
+    drawing.vertexLinkedFunctions = descriptor.meshLinkedFunctions;
+    drawing.fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
+    drawing.rasterSampleCount = descriptor.rasterSampleCount;
+    drawing.alphaToCoverageEnabled = descriptor.alphaToCoverageEnabled;
+    drawing.alphaToOneEnabled = descriptor.alphaToOneEnabled;
+    drawing.rasterizationEnabled = descriptor.rasterizationEnabled;
+    for (NSUInteger i = 0; i < 8; ++i)
+        drawing.colorAttachments[i] = descriptor.colorAttachments[i];
+    drawing.depthAttachmentPixelFormat = descriptor.depthAttachmentPixelFormat;
+    drawing.stencilAttachmentPixelFormat = descriptor.stencilAttachmentPixelFormat;
+    auto* pipeline = (NAMDirectMeshPipeline*)makeRenderPipelineOfCount(device, drawing, archive, 0);
+    pipeline->object = object;
+    pipeline->mesh = mesh;
+    pipeline->objectThreads = objectThreads;
+    pipeline->meshThreads = meshThreads;
+    pipeline->gridMost = descriptor.maxTotalThreadgroupsPerMeshGrid ?: DirectMeshWork::gridTotal;
+    if (descriptor.fragmentFunction) {
+        const auto handles = render::looks_up_textures(pipeline->pipeline.get(), PIANO_RENDER_FRAGMENT);
+        if (handles || reflection)
+            entries.fragmentEntries = directFunctionStageReflection((NAMDirectFunction*)descriptor.fragmentFunction);
+        if (handles)
+            pipeline->argumentHandles[PIANO_RENDER_FRAGMENT] = directArgumentHandles(entries.fragmentEntries);
+    }
+    if (reflection)
+        *reflection = entries;
     return pipeline;
 }
 
@@ -1809,7 +1953,7 @@ static Class directBaseClass(id self)
 - (float)maxLineWidth { return native::rop::kMaxLineWidth; }     // GRAS_SU_CNTL.LINEHALFWIDTH
 - (float)maxPointSize { return native::rop::kMaxPointSize; }    // GRAS_SU_POINT_MINMAX.MAX
 - (NSUInteger)maxVisibilityQueryOffset { return 65536; }
-- (NSUInteger)maxRasterizationRateLayerCount { return 0; }
+- (NSUInteger)maxRasterizationRateLayerCount { return kDirectRateMapLayers; }
 - (NSUInteger)maxTessellationFactor { return 64; }
 // The largest sample count with programmable positions (the engine's max_custom_sample_positions,
 // Turnip's 2x and 4x sampleLocationSampleCounts); an M5 Pro answers 8, its largest sample count.
@@ -1827,11 +1971,10 @@ static Class directBaseClass(id self)
     return [self minimumLinearTextureAlignmentForPixelFormat:format];
 }
 - (NSUInteger)maxConcurrentExecutingCompilationTasks { return self.maximumConcurrentCompilationTaskCount; }
-- (NSUInteger)sparseTileSizeInBytes { return 0; }
+- (NSUInteger)sparseTileSizeInBytes { return directSparseSupported() ? kDirectSparseTileBytes : 0; }
 - (NSUInteger)sparseTileSizeInBytesForSparsePageSize:(MTLSparsePageSize)sparsePageSize
 {
-    (void)sparsePageSize;
-    return 0;
+    return directSparseSupported() ? directSparseTileBytes(sparsePageSize) : 0;
 }
 - (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size
 {
@@ -1871,7 +2014,10 @@ static Class directBaseClass(id self)
 {
     return count >= 1 && count <= kDirectVertexAmplificationMax;
 }
-- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { (void)layerCount; return NO; }
+- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount
+{
+    return layerCount >= 1 && layerCount <= kDirectRateMapLayers;
+}
 // The weights of the vertices in the draw's order (direct-a830/gfx/DirectBarycentricNir.h).
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
 - (BOOL)areBarycentricCoordsSupported { return YES; }
@@ -1883,7 +2029,7 @@ static Class directBaseClass(id self)
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsRenderDynamicLibraries { return YES; }
-- (BOOL)supportsPlacementSparse { return NO; }
+- (BOOL)supportsPlacementSparse { return directSparseSupported(); }
 - (BOOL)supportsASTCTextureCompression { return YES; }
 - (BOOL)supportsASTCHDRTextureCompression { return YES; }
 - (BOOL)isASTCPixelFormatsSupported { return YES; }
@@ -1896,7 +2042,8 @@ static Class directBaseClass(id self)
 - (BOOL)supportsMSAAStencilResolve { return YES; }
 - (BOOL)supportsMSAADepthResolveFilter { return YES; }     // directReplacedDepth
 - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
-- (BOOL)supportsMeshShaders { return NO; }
+// DirectMesh.inc
+- (BOOL)supportsMeshShaders { return YES; }
 - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
 - (BOOL)supportsProgrammableBlending { return self.isFramebufferReadSupported; }
 - (BOOL)supportsReadWriteTextureCubeArguments { return YES; }
@@ -1950,13 +2097,14 @@ static Class directBaseClass(id self)
 - (BOOL)supportsSIMDGroupMatrix { return YES; }
 - (BOOL)supportsImageBlocks { return NO; }
 - (BOOL)supportsImageBlockSampleCoverageControl { return NO; }
-- (BOOL)supportsVariableRateRasterization { return NO; }
+- (BOOL)supportsVariableRateRasterization { return YES; }
 - (BOOL)supportsVertexAmplification { return YES; }
 - (BOOL)supportsViewportAndScissorArray { return NO; }
-- (BOOL)supportsSparseTextures { return NO; }
-- (BOOL)supportsSparseHeaps { return NO; }
-- (BOOL)supportsSparseDepthAttachments { return NO; }
-- (NSUInteger)sparseTexturesSupport { return 0; }
+// Of the kernel: one before 12-28 has no pages to give one by one.
+- (BOOL)supportsSparseTextures { return directSparseSupported(); }
+- (BOOL)supportsSparseHeaps { return directSparseSupported(); }
+- (BOOL)supportsSparseDepthAttachments { return directSparseSupported(); }
+- (NSUInteger)sparseTexturesSupport { return directSparseSupported() ? 3 : 0; }
 - (BOOL)supportsDepthBoundsTesting { return NO; }
 - (BOOL)supportsPVRTC { return YES; }
 - (BOOL)supports3DASTCTextures { return YES; }
@@ -1972,7 +2120,7 @@ static Class directBaseClass(id self)
 - (BOOL)supportsMTL4Compiler { return YES; }
 - (BOOL)supportsMTL4ComputeCommandEncoder { return YES; }
 - (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
-- (BOOL)supportsMTL4PlacementSparse { return NO; }
+- (BOOL)supportsMTL4PlacementSparse { return directSparseSupported(); }
 - (BOOL)supportsMTL4PSOSpecialization { return YES; }
 - (BOOL)supportsMTL4LateBoundRenderTargets { return NO; }
 - (BOOL)supportsMTLTextureViewPools { return NO; }
@@ -2175,6 +2323,16 @@ static Class directBaseClass(id self)
     fence.device = self;
     return fence;
 }
+- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor*)descriptor
+{
+    try {
+        return directRateMap(self, descriptor);
+    } catch (const std::exception& error) {
+        const auto detail = std::string("op=newRasterizationRateMap detail=") + error.what();
+        piano::direct::record_failure(piano::direct::FailureReason::creation_buffer_refused, detail.c_str());
+        return nil;
+    }
+}
 - (id<MTLSharedEvent>)newSharedEventWithOptions:(NSUInteger)options
 {
     (void)options;
@@ -2345,16 +2503,22 @@ static Class directBaseClass(id self)
     NSError* error = nil;
     auto heap = makeMetal<id<MTLHeap>>(&error, MTLCommandBufferErrorDomain,
                                        piano::direct::FailureReason::creation_heap_refused, context, [&] {
-        if (!descriptor || (descriptor.type != MTLHeapTypeAutomatic && descriptor.type != MTLHeapTypePlacement) ||
+        const bool sparse = descriptor.type == MTLHeapTypeSparse && descriptor.storageMode == MTLStorageModePrivate && directSparseSupported();
+        if (!descriptor || (descriptor.type != MTLHeapTypeAutomatic && descriptor.type != MTLHeapTypePlacement && !sparse) ||
             (descriptor.storageMode != MTLStorageModeShared && descriptor.storageMode != MTLStorageModePrivate) ||
             !descriptor.size || descriptor.size > self.maxBufferLength)
             throw std::invalid_argument("invalid Direct Metal heap descriptor");
         auto* heap = [NAMDirectHeap new];
         heap.device = self;
         heap.descriptor = [descriptor copy];
-        heap.descriptor.size = heapAlign(descriptor.size, heapTextureAlignment);
+        const NSUInteger tileBytes = !sparse ? 0 : directSparseTileBytes(descriptor.sparsePageSize) ?: kDirectSparseTileBytes;
+        heap.descriptor.size = heapAlign(descriptor.size, tileBytes ?: heapTextureAlignment);
         heap->ranges = std::make_shared<DirectHeapRanges>();
         heap->backing = allocateMetal(heap.size);
+        heap->sparse = std::make_shared<DirectSparseMemory>(DirectSparseMemory{heap->backing, {}, tileBytes});
+        for (NSUInteger tile = tileBytes ? heap.size / tileBytes : 0; tile--;)
+            heap->sparse->free.push_back(uint32_t(tile));
+        heap->sparse->references.resize(heap->sparse->free.size());
         return heap;
     });
     reportAllocationFailure("heap", descriptor.size, descriptor.resourceOptions, error);
@@ -2413,6 +2577,32 @@ static Class directBaseClass(id self)
     });
     reportAllocationFailure("buffer", length, options, error);
     return buffer;
+}
+// Metal 4 gives it memory with the queue's updateBufferMappings:heap:operations:count:.
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+             placementSparsePageSize:(MTLSparsePageSize)page
+{
+    char context[160];
+    std::snprintf(context, sizeof(context), "op=newSparseBuffer storage=%s size=%lu",
+                  piano::direct::storage_mode_name((options >> MTLResourceStorageModeShift) & 0xf), (unsigned long)length);
+    return makeMetal<id<MTLBuffer>>(nullptr, MTLCommandBufferErrorDomain,
+                                    piano::direct::FailureReason::creation_buffer_refused, context, [&] {
+        const uint32_t tileBytes = directSparseTileBytes(page);
+        if (!directSparseSupported())
+            throw std::runtime_error("this kernel has no sparse resources");
+        if (!tileBytes || !length || ((options >> MTLResourceStorageModeShift) & 0xf) != MTLStorageModePrivate)
+            throw std::invalid_argument("a sparse buffer has a length, a sparse page size and private storage");
+        const uint64_t bytes = heapAlign(length, tileBytes);
+        auto sparse = std::make_shared<DirectSparse>(bytes, tileBytes);
+        sparse->addresses = directSparseAddresses(bytes);
+        auto* buffer = [NAMDirectBuffer new];
+        buffer.device = self;
+        buffer.resourceOptions = options;
+        buffer.length = length;
+        buffer->backing = sparse->addresses;
+        buffer->_sparse = std::move(sparse);
+        return buffer;
+    });
 }
 - (id<MTLBuffer>)newBufferWithBytes:(const void*)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 {
@@ -2506,7 +2696,7 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
     id ranges = [descriptor respondsToSelector:@selector(addressRanges)] ? desc.addressRanges : nil;
     const NSInteger sparse = [descriptor respondsToSelector:@selector(placementSparsePageSize)] ? desc.placementSparsePageSize : 0;
     const NSUInteger alignment = [descriptor respondsToSelector:@selector(alignment)] ? desc.alignment : 0;
-    if (pinned || parent || ranges || sparse ||
+    if (pinned || parent || ranges ||
         (alignment && (!std::has_single_bit(alignment) || alignment > 4096))) {
         directUnsupportedOnce(_cmd);
         return nil;
@@ -2515,6 +2705,13 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
     void* contents = [descriptor respondsToSelector:@selector(contents)] ? desc.contents : nullptr;
     const NSUInteger length = desc.length;
     const MTLResourceOptions options = desc.resourceOptions;
+    if (sparse) {
+        if (surface || contents) {
+            directUnsupportedOnce(_cmd);
+            return nil;
+        }
+        return [self newBufferWithLength:length options:options placementSparsePageSize:MTLSparsePageSize(sparse)];
+    }
     if (surface) {
         if (contents || (length && length != IOSurfaceGetAllocSize(surface))) {
             directUnsupportedOnce(_cmd);
@@ -2593,6 +2790,15 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
     if (!format)
         return refuse(cause);
     const auto stored = directAttachmentStorage(descriptor, format->texture).value_or(format->texture);
+    if (@available(macOS 26.0, iOS 26.0, *)) {
+        // Metal 4 gives it memory with the queue's updateTextureMappings:heap:operations:count:.
+        if (const auto page = descriptor.placementSparsePageSize) {
+            cause = "a texture of this pixel format or type cannot be sparse";
+            auto* texture = stored != format->texture ? nil :
+                directSparseTexture(self, descriptor, stored, directSparseTileBytes(page), cause);
+            return texture ?: refuse(cause);
+        }
+    }
     if (tex::format_info(stored).numeric == tex::Numeric::Video) {
         char context[256];
         formatDirectTextureDetail(context, sizeof(context), "newTexture", descriptor);
@@ -3075,44 +3281,55 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor*)descriptor
                                                                  error:(NSError**)error
 {
-    (void)descriptor;
-    directUnsupportedError(_cmd, error, MTLLibraryErrorDomain);
-    return nil;
+    return [self newRenderPipelineStateWithMeshDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:error];
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor*)descriptor
                                                                options:(MTLPipelineOption)options
                                                             reflection:(MTLAutoreleasedRenderPipelineReflection*)reflection
                                                                  error:(NSError**)error
 {
-    (void)descriptor;
-    (void)options;
+    DirectPipelineCreateScope created(0);
     if (reflection)
         *reflection = nil;
-    directUnsupportedError(_cmd, error, MTLLibraryErrorDomain);
-    return nil;
+    char osToken[65], msToken[65], fsToken[65], context[256];
+    directSanitizeToken(osToken, sizeof(osToken), directFunctionDiagnosticName(descriptor.objectFunction), "none");
+    directSanitizeToken(msToken, sizeof(msToken), directFunctionDiagnosticName(descriptor.meshFunction), "none");
+    directSanitizeToken(fsToken, sizeof(fsToken), directFunctionDiagnosticName(descriptor.fragmentFunction), "none");
+    std::snprintf(context, sizeof(context), "op=newMeshPipeline os=%s ms=%s fs=%s", osToken, msToken, fsToken);
+    __strong NAMDirectRenderReflection* bindings = nil;
+    const bool wanted = wantsPipelineReflection(options, reflection != nullptr);
+    auto result = makeMetal<id<MTLRenderPipelineState>>(error, MTLLibraryErrorDomain,
+                                                        piano::direct::FailureReason::dispatch_variant_failed, context, [&] {
+        return makeDirectMeshPipeline(self, descriptor, directPipelineArchive(self, options, descriptor.binaryArchives),
+                                      wanted ? &bindings : nullptr);
+    });
+    if (result && wanted)
+        *reflection = bindings;
+    created.failed(!result);
+    if (!result && gDirectDeviceState->statsEnabled)
+        ++gDirectDeviceState->pipelineErrors;
+    return result;
 }
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor*)descriptor
                                completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler
 {
-    (void)descriptor;
-    NSError* error = directUnsupportedError(_cmd, nullptr, MTLLibraryErrorDomain);
-    if (!handler)
-        return;
-    dispatch_async(gDirectDeviceState->callbacks, ^{
-        handler(nil, error);
-    });
+    [self newRenderPipelineStateWithMeshDescriptor:descriptor options:MTLPipelineOptionNone
+        completionHandler:handler ? ^(id<MTLRenderPipelineState> state, MTLRenderPipelineReflection*, NSError* error) {
+            handler(state, error);
+        } : MTLNewRenderPipelineStateWithReflectionCompletionHandler(nil)];
 }
 - (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor*)descriptor
                                          options:(MTLPipelineOption)options
                                completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
 {
-    (void)descriptor;
-    (void)options;
-    NSError* error = directUnsupportedError(_cmd, nullptr, MTLLibraryErrorDomain);
     if (!handler)
         return;
-    dispatch_async(gDirectDeviceState->callbacks, ^{
-        handler(nil, nil, error);
+    MTLMeshRenderPipelineDescriptor* snapshot = [descriptor copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError* error = nil;
+        MTLRenderPipelineReflection* reflection = nil;
+        auto pipeline = [self newRenderPipelineStateWithMeshDescriptor:snapshot options:options reflection:&reflection error:&error];
+        handler(pipeline, reflection, error);
     });
 }
 // The surface behind newSharedTextureWithDescriptor:. Metal's base device adds what the texture is to this
@@ -3276,31 +3493,46 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount
 {
-    (void)textureType;
-    (void)pixelFormat;
-    (void)sampleCount;
-    directUnsupportedOnce(_cmd);
-    return MTLSizeMake(0, 0, 0);
+    return directSparseTileSize(textureType, pixelFormat, sampleCount, MTLSparsePageSize16);
 }
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType pixelFormat:(MTLPixelFormat)pixelFormat
                              sampleCount:(NSUInteger)sampleCount sparsePageSize:(MTLSparsePageSize)sparsePageSize
 {
-    (void)textureType;
-    (void)pixelFormat;
-    (void)sampleCount;
-    (void)sparsePageSize;
-    directUnsupportedOnce(_cmd);
-    return MTLSizeMake(0, 0, 0);
+    return directSparseTileSize(textureType, pixelFormat, sampleCount, sparsePageSize);
 }
 - (MTLSize)tileSizeWithSparsePageSize:(MTLSparsePageSize)sparsePageSize textureType:(MTLTextureType)textureType
                           pixelFormat:(MTLPixelFormat)pixelFormat sampleCount:(NSUInteger)sampleCount
 {
-    (void)sparsePageSize;
-    (void)textureType;
-    (void)pixelFormat;
-    (void)sampleCount;
-    directUnsupportedOnce(_cmd);
-    return MTLSizeMake(0, 0, 0);
+    return directSparseTileSize(textureType, pixelFormat, sampleCount, sparsePageSize);
+}
+- (void)convertSparsePixelRegions:(const MTLRegion*)pixels toTileRegions:(MTLRegion*)tiles withTileSize:(MTLSize)tile
+                    alignmentMode:(MTLSparseTextureRegionAlignmentMode)mode numRegions:(NSUInteger)count
+{
+    const bool outward = mode == MTLSparseTextureRegionAlignmentModeOutward;
+    const auto convert = [&](NSUInteger from, NSUInteger size, NSUInteger tile, NSUInteger& first, NSUInteger& across) {
+        tile = std::max<NSUInteger>(tile, 1);
+        const auto down = [&](NSUInteger at) { return at / tile; };
+        const auto up = [&](NSUInteger at) { return at / tile + (at % tile != 0); };
+        first = outward ? down(from) : up(from);
+        across = std::max(outward ? up(from + size) : down(from + size), first) - first;
+    };
+    for (NSUInteger i = 0; i < count; ++i) {
+        const MTLRegion in = pixels[i];
+        MTLRegion out;
+        convert(in.origin.x, in.size.width, tile.width, out.origin.x, out.size.width);
+        convert(in.origin.y, in.size.height, tile.height, out.origin.y, out.size.height);
+        convert(in.origin.z, in.size.depth, tile.depth, out.origin.z, out.size.depth);
+        tiles[i] = out;
+    }
+}
+- (void)convertSparseTileRegions:(const MTLRegion*)tiles toPixelRegions:(MTLRegion*)pixels withTileSize:(MTLSize)tile
+                      numRegions:(NSUInteger)count
+{
+    for (NSUInteger i = 0; i < count; ++i) {
+        const auto [at, size] = tiles[i];
+        pixels[i] = MTLRegionMake3D(at.x * tile.width, at.y * tile.height, at.z * tile.depth,
+                                    size.width * tile.width, size.height * tile.height, size.depth * tile.depth);
+    }
 }
 @end
 

@@ -154,12 +154,14 @@ fn translate_with_constants(
     let budget = Budget::standard();
     let vs_bytes = vs;
     let vs = library(vs)?.function(vertex).map_err(|e| e.to_string())?;
-    if vs.info().stage != FunctionStage::Vertex {
+    let mesh = vs.info().stage == FunctionStage::Mesh;
+    if !mesh && vs.info().stage != FunctionStage::Vertex {
         return Err("expected a vertex entry".into());
     }
-    let patch = patch_state(&vs, options, &budget)?;
+    let patch = if mesh { None } else { patch_state(&vs, options, &budget)? };
     let attributes = match &patch {
         Some((_, layout)) => layout.clone(),
+        None if mesh => VertexDescriptor::new(),
         None => vertex_descriptor(&vs, &budget)?,
     };
     let [vertex_inputs, fragment_inputs] = specialization;
@@ -219,8 +221,9 @@ fn translate_with_constants(
     };
     let limit = declared(&descriptor.vertex) + descriptor.fragment.as_ref().map_or(0, declared);
     let mut zeroed = 0;
+    let device = pipeline_device(patch.is_some(), mesh)?;
     let pipeline = loop {
-        match pipeline_device(patch.is_some())?.compile_render_pipeline(&descriptor, &budget) {
+        match compile_drawing(&device, &descriptor, mesh, &budget) {
             Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index })) if zeroed < limit => {
                 let zeroed_fs = match descriptor.fragment.as_mut() {
                     Some(fragment) => zero_unset_constant(fragment, index)?,

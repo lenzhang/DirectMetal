@@ -721,6 +721,8 @@ static NSMethodSignature* directFallbackSignature(Class cls, SEL selector, Proto
     static const char* const kBlitEncCls[] = {"MTLIOAccelBlitCommandEncoder", nullptr};
     static const char* const kAccelEncSPI[] = {"MTLAccelerationStructureCommandEncoderSPI", nullptr};
     static const char* const kAccelEncCls[] = {"_MTLAccelerationStructureCommandEncoder", nullptr};
+    static const char* const kStateEncSPI[] = {"MTLResourceStateCommandEncoderSPI", nullptr};
+    static const char* const kStateEncCls[] = {"MTLIOAccelResourceStateCommandEncoder", nullptr};
     static const char* const kResourceSPI[] = {"MTLResourceSPI", nullptr};
     static const char* const kResourceCls[] = {"_MTLAllocation", "_MTLResource", "MTLIOAccelResource", nullptr};
     static const char* const kTextureSPI[] = {"MTLTextureSPI", nullptr};
@@ -774,6 +776,8 @@ static NSMethodSignature* directFallbackSignature(Class cls, SEL selector, Proto
     static const char* const kSamplerCls[] = {"_MTLSamplerState", nullptr};
     static const char* const kEventSPI[] = {"MTLSharedEventSPI", "MTLEventSPI", nullptr};
     static const char* const kEventCls[] = {"_MTLSharedEvent", "_MTLEvent", "MTLIOAccelEvent", nullptr};
+    static const char* const kRateMapSPI[] = {"MTLRasterizationRateMapSPI", nullptr};
+    static const char* const kRateMapCls[] = {"_MTLRasterizationRateMap", nullptr};
     static const char* const kFenceSPI[] = {"MTLFenceSPI", nullptr};
     static const char* const kFenceCls[] = {"_MTLFence", "MTLIOAccelFence", nullptr};
     static const char* const kArchiveSPI[] = {"MTLBinaryArchiveSPI", nullptr};
@@ -815,6 +819,7 @@ static NSMethodSignature* directFallbackSignature(Class cls, SEL selector, Proto
         {"NAMDirectComputeEncoder", kComputeEncSPI, kComputeEncCls, kComputeEncExtra},
         {"NAMDirectBlitEncoder", kBlitEncSPI, kBlitEncCls, nullptr},
         {"NAMDirectAccelerationEncoder", kAccelEncSPI, kAccelEncCls, nullptr},
+        {"NAMDirectResourceStateEncoder", kStateEncSPI, kStateEncCls, nullptr},
         {"NAMDirectResource", kResourceSPI, kResourceCls, nullptr},
         {"NAMDirectTexture", kTextureSPI, kTextureCls, nullptr},
         {"NAMDirectBuffer", kBufferSPI, kBufferCls, kBufferExtra},
@@ -833,6 +838,7 @@ static NSMethodSignature* directFallbackSignature(Class cls, SEL selector, Proto
         {"NAMDirectSampler", kSamplerSPI, kSamplerCls, nullptr},
         {"NAMDirectSharedEvent", kEventSPI, kEventCls, nullptr},
         {"NAMDirectFence", kFenceSPI, kFenceCls, nullptr},
+        {"NAMDirectRateMap", kRateMapSPI, kRateMapCls, nullptr},
         {"NAMDirectBinaryArchive", kArchiveSPI, kArchiveCls, nullptr},
         {"NAMDirectResidencySet", kResidencySPI, kResidencyCls, nullptr},
         {"NAMDirectArgumentEncoder", kArgEncSPI, kArgEncCls, nullptr},
@@ -1363,6 +1369,8 @@ static DirectDeviceState* gDirectDeviceState;
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
 
+#include "DirectSparse.inc"
+
 @interface NAMDirectResource : NAMDirectObject
 @property(nonatomic) MTLResourceOptions resourceOptions;
 @property(nonatomic,strong) id<MTLHeap> heap;
@@ -1488,6 +1496,7 @@ static DirectDeviceState* gDirectDeviceState;
     NSUInteger _length;
     DirectKnown<DirectRange> _range;   // directRange: storage and length are final once the buffer is returned
     IOSurfaceRef _iosurface;
+    std::shared_ptr<DirectSparse> _sparse;   // of a placement sparse buffer
 @private
     std::once_flag _computeOnce;
     native::Buffer _computeBacking;
@@ -1536,6 +1545,7 @@ struct DirectAttachmentFacts {
     DirectKnown<DirectAttachmentFacts> _attachment;
     DirectKnown<piano_render_surface> _firstSurface;   // renderSurface:0 slice:0, for passes
     std::atomic<bool> _hasArgumentID;                  // in the index of DirectArguments.inc
+    std::shared_ptr<DirectSparse> _sparse;             // a sparse texture's, and its views'
 }
 @property(nonatomic,strong) MTLTextureDescriptor* descriptor;
 @property(nonatomic,strong) NAMDirectBuffer* buffer;
@@ -1576,6 +1586,7 @@ static void directForgetArgumentTexture(NAMDirectTexture* texture);
         desc.surface_code = spec.linear_import->surface_code;
         desc.plane = spec.linear_import->plane;
     }
+    desc.every_level_tiled = spec.every_level_tiled;
     return desc;
 }
 
@@ -1915,6 +1926,38 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
     return texture;
 }
 
+// A texture that gets its memory tile by tile, on addresses of its own.
+static NAMDirectTexture* directSparseTexture(id<MTLDevice> device, MTLTextureDescriptor* desc, tex::Format format, uint32_t tileBytes,
+                                             const char*& cause)
+{
+    if (!directSparseSupported()) {
+        cause = "this kernel has no sparse resources";
+        return nil;
+    }
+    if (!tileBytes || desc.storageMode != MTLStorageModePrivate) {
+        cause = "a sparse texture has a sparse page size and private storage";
+        return nil;
+    }
+    auto layout = directSparseLayout(desc, format, tileBytes, cause);
+    if (!layout)
+        return nil;
+    auto sparse = std::make_shared<DirectSparse>(*layout, tileBytes);
+    try {
+        sparse->addresses = directSparseAddresses(layout->size_bytes());
+    } catch (const std::exception&) {
+        cause = "no addresses for a sparse texture of this size";
+        return nil;
+    }
+    auto* texture = [NAMDirectTexture new];
+    texture.device = device;
+    texture.descriptor = [desc copy];
+    texture.resourceOptions = desc.resourceOptions;
+    texture->layout = std::move(*layout);
+    texture->backing = sparse->addresses;
+    texture->_sparse = std::move(sparse);
+    return texture;
+}
+
 static native::Buffer directHeapView(id<MTLHeap> heap, const BufferHandle& view);
 
 static DirectRange directBufferRange(__unsafe_unretained NAMDirectBuffer* buffer)
@@ -1982,7 +2025,7 @@ static DirectRange directBufferRange(__unsafe_unretained NAMDirectBuffer* buffer
     return self.storageMode == MTLStorageModePrivate ? nullptr :
            piano_render_buffer_contents(backing.get());
 }
-- (NSUInteger)allocatedSize { return self.length; }
+- (NSUInteger)allocatedSize { return _sparse ? directSparsePlaced(*_sparse) : self.length; }
 - (uint64_t)gpuAddress
 {
     const uint64_t address = render::unwrap(backing.get()).gpu_address();
@@ -2008,9 +2051,12 @@ static DirectRange directBufferRange(__unsafe_unretained NAMDirectBuffer* buffer
 - (id<MTLBuffer>)remoteStorageBuffer { return nil; }
 - (id<MTLBuffer>)newRemoteBufferViewForDevice:(id<MTLDevice>)device { (void)device; return nil; }
 #ifdef __MAC_26_0
-- (MTLBufferSparseTier)sparseBufferTier API_AVAILABLE(macos(26.0), ios(26.0)) { return MTLBufferSparseTierNone; }
+- (MTLBufferSparseTier)sparseBufferTier API_AVAILABLE(macos(26.0), ios(26.0))
+{
+    return _sparse ? MTLBufferSparseTier1 : MTLBufferSparseTierNone;
+}
 #else
-- (NSInteger)sparseBufferTier { return 0; }
+- (NSInteger)sparseBufferTier { return _sparse ? 1 : 0; }
 #endif
 - (uint64_t)parentGPUAddress { return 0; }
 - (uint64_t)parentGPUSize { return 0; }
@@ -2271,7 +2317,7 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
 {
     return _descriptor.usage == MTLTextureUsageUnknown ? directDefaultTextureUsage : _descriptor.usage;
 }
-- (NSUInteger)allocatedSize { return backing ? layout->size_bytes() : 0; }
+- (NSUInteger)allocatedSize { return _sparse ? directSparsePlaced(*_sparse) : backing ? layout->size_bytes() : 0; }
 - (BOOL)isFramebufferOnly { return NO; }
 // A handle carries the surface and nothing of the texture. What a peer opens is the image Metal recorded in the
 // surface when it made it for newSharedTextureWithDescriptor:, always at plane 0, so a texture can be shared when
@@ -2290,11 +2336,23 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
            recorded(kMetalTextureSwizzleKey, self.swizzleKey);
 }
 - (BOOL)isCompressed { return NO; }
-- (BOOL)isSparse { return NO; }
+- (BOOL)isSparse { return _sparse != nullptr; }
+#ifdef __MAC_26_0
+- (MTLTextureSparseTier)sparseTextureTier API_AVAILABLE(macos(26.0), ios(26.0))
+{
+    return _sparse ? MTLTextureSparseTier1 : MTLTextureSparseTierNone;
+}
+#else
+- (NSInteger)sparseTextureTier { return _sparse ? 1 : 0; }
+#endif
 - (BOOL)allowGPUOptimizedContents { return NO; }
 - (NSUInteger)rotation { return 0; }
-- (NSUInteger)firstMipmapInTail { return 0; }
-- (NSUInteger)tailSizeInBytes { return 0; }
+// A view's levels count from its own first one.
+- (NSUInteger)firstMipmapInTail
+{
+    return _sparse ? std::max(_sparse->tiles.tail_level, _absoluteView.base_mip) - _absoluteView.base_mip : 0;
+}
+- (NSUInteger)tailSizeInBytes { return _sparse ? NSUInteger(_sparse->tiles.tail_tiles) * _sparse->tiles.tile_bytes : 0; }
 - (uint64_t)gpuAddress { return backing ? render::unwrap(backing.get()).gpu_address() + self.bufferOffset : 0; }
 - (NSUInteger)numFaces
 {
@@ -2497,6 +2555,7 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
         result->backing = backing;
         result->_parentTexture = self;
         result->_rootTexture = root;
+        result->_sparse = _sparse;
         result->_absoluteView = absoluteView;
         result->_parentRelativeLevel = levels.location;
         result->_parentRelativeSlice = slices.location;
@@ -2594,6 +2653,7 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
     const auto swizzle = layout->swizzle();
     for (unsigned i = 0; i < swizzle.size(); ++i)
         desc.swizzle[i] = uint8_t(swizzle[i]) + 1;
+    desc.every_level_tiled = spec.every_level_tiled;
     if (spec.linear_import) {
         const auto& root = *(_rootTexture ?: self)->layout;
         desc.memory.length = std::min<uint64_t>(root.size_bytes(), _buffer.length);

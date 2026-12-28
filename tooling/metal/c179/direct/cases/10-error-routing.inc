@@ -89,25 +89,23 @@ id<MTLRenderCommandEncoder> checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto encoder = [command renderCommandEncoderWithDescriptor:pass];
-    MTLDrawPrimitivesIndirectArguments args{3, 1, 0, 0};
-    auto indirect = [queue.device newBufferWithBytes:&args length:sizeof(args) options:shared];
-    require(encoder && indirect && !command.error, "create the missing indirect draw fixture");
-    encoder.label = @"dm10 indirect draw";
+    require(encoder && !command.error, "create the missing call fixture");
+    encoder.label = @"dm10 missing call";
     [command presentDrawable:drawable];
-    // A draw the encoder does not answer (the mesh indirect draw; the plain indirect draws
-    // are dm-114's): its selector reaches the base class's missing-selector path.
-    const SEL selector = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
-    require(![encoder respondsToSelector:selector], "the mesh indirect draw must enter selector forwarding");
+    // A call the encoder does not answer: its selector reaches the base class's missing-selector path.
+    const SEL selector = sel_registerName("dispatchThreadsPerTile:withCondition:");
+    const auto missing = [&] {
+        ((void (*)(id, SEL, MTLSize, NSInteger))objc_msgSend)(encoder, selector, MTLSizeMake(8, 8, 1), 0);
+    };
+    require(![encoder respondsToSelector:selector], "the conditional tile dispatch must enter selector forwarding");
     const auto count = failures();
-    [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
-            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    missing();
     NSError* first = command.error;
     require(first && [first.domain isEqualToString:MTLCommandBufferErrorDomain] &&
             [first.localizedDescription containsString:NSStringFromSelector(selector)] &&
             [first.localizedDescription containsString:encoder.label],
             "first command error needs its domain, selector and label");
-    [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
-            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+    missing();
     [encoder endEncoding];
     [encoder endEncoding];
 
@@ -243,11 +241,11 @@ static void dm10(id<MTLDevice> device, char** argv)
     [(NSObject*)encoder forwardInvocation:call];
     require(failures() == beforeUnknown + 1 && !completed.error, "unclassified selector failed the recording");
     [encoder endEncoding];
-    require(![completed resourceStateCommandEncoder] && failures() == beforeUnknown + 2,
+    require(!((id (*)(id, SEL))objc_msgSend)(completed, sel_registerName("videoCommandEncoder")) && failures() == beforeUnknown + 2,
             "missing command factory must return nil and count one refusal");
     NSError* factoryError = completed.error;
     require(factoryError && [factoryError.domain isEqualToString:MTLCommandBufferErrorDomain] &&
-            [factoryError.localizedDescription isEqualToString:@"Unsupported Direct command resourceStateCommandEncoder"],
+            [factoryError.localizedDescription isEqualToString:@"Unsupported Direct command videoCommandEncoder"],
             "missing command factory fails the recording by name");
     [completed commit];
     [completed waitUntilCompleted];
@@ -303,11 +301,10 @@ static void dm10(id<MTLDevice> device, char** argv)
             expectOnce(log, target, selector);
     }
     expectOnce(log, encoder, synthetic);
-    expectOnce(log, completed, @selector(resourceStateCommandEncoder));
+    expectOnce(log, completed, sel_registerName("videoCommandEncoder"));
     expectOnce(log, texture, @selector(newSharedTextureHandle));
     expectOnce(log, detached, setter);
-    expectOnce(log, failedEncoder,
-               @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:));
+    expectOnce(log, failedEncoder, sel_registerName("dispatchThreadsPerTile:withCondition:"));
     require(log.find(" selector=protectionOptions\n") == std::string::npos &&
             log.find(" selector=setProtectionOptions:\n") == std::string::npos &&
             log.find(" selector=setImageblockWidth:height:\n") == std::string::npos,

@@ -322,6 +322,16 @@ struct TailPatch {
     return {p, float2(float(most) + float(simd_all(id < 100)), even)};
 }
 
+// size() in a function that is not inlined stays a call.
+__attribute__((noinline)) uint point_count(patch_control_point<Vertex> points) { return points.size(); }
+
+[[patch(triangle, 3)]] vertex Varying patch_count_vs(PatchData in [[stage_in]], float3 at [[position_in_patch]]) {
+    float sum = 0;
+    for (uint i = 0; i < point_count(in.points); ++i)
+        sum += at[i] * float(i + 1);
+    return {in.points[0].position, float2(float(point_count(in.points)), sum)};
+}
+
 [[patch(quad, 4)]] vertex Varying patch_amplified_vs(PatchData in [[stage_in]], float2 at [[position_in_patch]],
                                                      uint amplificationID [[amplification_id]]) {
     const float4 p = mix(mix(in.points[0].position, in.points[1].position, at.x),

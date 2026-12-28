@@ -126,6 +126,14 @@ extern "C" void piano_phase3_host_gpu_timeline(uint32_t nsPerJob, uint32_t nsPer
 extern "C" void piano_phase3_host_large_bo_cost(uint32_t allocNsPerMiB, uint32_t freeNsPerMiB);
 // What each draw adds to the GPU's sample counter: 1 unless set.
 extern "C" void piano_phase3_host_samples_per_draw(uint64_t samples);
+// The pages of the sparse object at `address`, in order: the GPU address of the memory each has, or zero. How many there are, with
+// the first `capacity` in `out`.
+extern "C" size_t piano_phase3_host_sparse_pages(uint64_t address, uint64_t* out, size_t capacity);
+// Force BoBind to return Busy until disabled. Returns the number of refusals since the last call.
+extern "C" unsigned piano_phase3_host_busy_binds(bool enabled);
+extern "C" void piano_phase3_host_defer_frees(bool enabled);
+// The bytes the simulated kernel has at a GPU address, read or written. False if no object holds them all.
+extern "C" bool piano_phase3_host_gpu_bytes(uint64_t address, void* bytes, size_t count, bool write);
 // peakLiveBytes and peakTransientBytes start again from the present state.
 extern "C" void piano_phase3_host_reset_peaks();
 // Instructions the fake kernel itself has run so far: [0] on the main thread, [1] on every other one.
@@ -215,6 +223,7 @@ struct DirectHostKernelDraw {
     uint64_t sampled[16];          // fragment texture addresses of bindless set 1
     uint8_t samplerCount;
     uint32_t samplers[16][4];      // the TEX_SAMP_0..3 words of the sampler slots in the bindless heaps
+    const void* arguments;         // an indirect draw's words in memory, else null; valid while their buffer is
     uint8_t depthFormat, separateStencil, samples; // DEPTH6_* (1: 16 bits, 4: 32), a stencil plane of its own, the pass's samples
 };
 struct DirectHostKernelDispatch {

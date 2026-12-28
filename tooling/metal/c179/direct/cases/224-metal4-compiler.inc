@@ -30,10 +30,11 @@ static void dm224(id<MTLDevice> device, char**)
     // Query the command API family and optional operations independently.
     const auto answers = [&](const char* name) { return ((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName(name)); };
     for (const char* has : {"supportsMTL4CommandQueue", "supportsMTL4CommandAllocator", "supportsMTL4Compiler", "supportsMTL4Counters",
-                            "supportsMTL4ComputeCommandEncoder", "supportsMTL4RenderCommandEncoder", "supportsMTL4PSOSpecialization"})
+                            "supportsMTL4ComputeCommandEncoder", "supportsMTL4RenderCommandEncoder", "supportsMTL4PSOSpecialization",
+                            "supportsMTL4PlacementSparse"})
         require(answers(has), has);
     for (const char* lacks : {"supportsTensors", "supportsMultiPlaneTensors", "supportsMachineLearningCommandEncoders",
-                              "supportsMTL4PlacementSparse", "supportsMTL4LateBoundRenderTargets", "supportsMTLTextureViewPools"})
+                              "supportsMTL4LateBoundRenderTargets", "supportsMTLTextureViewPools"})
         require(!answers(lacks), lacks);
     require([device supportsFamily:MTLGPUFamilyMetal4], "dm224 Metal 4 command and compiler family");
 
@@ -223,7 +224,7 @@ static void dm224(id<MTLDevice> device, char**)
     none = [compiler newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor*)nil compilerTaskOptions:nil error:&error];
     refused("no descriptor", @"missing", none, error);
     none = [compiler newRenderPipelineStateWithDescriptor:[MTL4MeshRenderPipelineDescriptor new] compilerTaskOptions:nil error:&error];
-    refused("a mesh pipeline", @"not supported", none, error);
+    refused("a mesh pipeline without a mesh function", @"no mesh function", none, error);
     none = [compiler newBinaryFunctionWithDescriptor:[MTL4BinaryFunctionDescriptor new] compilerTaskOptions:nil error:&error];
     refused("a binary function", @"not supported", none, error);
     auto* bad = [MTL4LibraryDescriptor new];

@@ -492,6 +492,8 @@ int piano_render_begin(const piano_render_pass_desc* raw, piano_render_encoder**
             pass.sample_position_count = desc.sample_position_count;
             for (uint32_t i = 0; i < desc.sample_position_count; ++i)
                 pass.sample_positions[i] = {desc.sample_positions[i][0], desc.sample_positions[i][1]};
+            if (desc.shading_rates.buffer)
+                pass.rates = {view(desc.shading_rates), desc.rates_width, desc.rates_height, desc.rates_pitch};
             merge_packed_actions(pass);
             return pass;
         })};
@@ -561,7 +563,8 @@ int piano_render_set_texture(piano_render_encoder* encoder, uint32_t id, uint32_
                     (desc->layers > 1 ? tex::TextureType::d2_array : tex::TextureType::d2),
             .mode = tex::LayoutMode(desc->mode), .width = desc->width, .height = desc->height,
             .depth = desc->volume_depth ? desc->volume_depth : desc->depth ? desc->depth : 1,
-            .layers = desc->layers, .mip_levels = desc->levels, .samples = desc->samples};
+            .layers = desc->layers, .mip_levels = desc->levels, .samples = desc->samples,
+            .every_level_tiled = desc->every_level_tiled != 0};
         if (desc->row_pitch || spec.type == tex::TextureType::buffer)
             spec.linear_import = tex::LinearImport{desc->row_pitch, desc->plane_offset, desc->surface_code, desc->plane, true};
         tex::ComponentMapping swizzle = tex::identity_swizzle;

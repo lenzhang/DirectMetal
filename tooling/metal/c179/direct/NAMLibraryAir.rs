@@ -212,6 +212,14 @@ mod nam_library_air {
                     t.threadgroup_memory_data_size()
                 );
             }
+            if let Some(p) = b.object_payload() {
+                let _ = write!(
+                    out,
+                    ",\"payload\":{{\"alignment\":{},\"size\":{}}}",
+                    p.object_payload_alignment(),
+                    p.object_payload_data_size()
+                );
+            }
             if let Some(t) = b.texture() {
                 let _ = write!(
                     out,
@@ -491,6 +499,8 @@ mod nam_library_air {
                 FunctionStage::Kernel => 3,
                 FunctionStage::Visible => 5,
                 FunctionStage::Intersection => 6,
+                FunctionStage::Mesh => 7,
+                FunctionStage::Object => 8,
                 _ => continue,
             };
             visit(context, function.name.as_ptr(), function.name.len(), stage);

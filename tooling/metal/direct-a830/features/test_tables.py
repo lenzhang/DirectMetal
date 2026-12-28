@@ -18,6 +18,7 @@ def section(text, start, end):
 with tempfile.TemporaryDirectory(dir=here) as tmp:
     p = Path(tmp)
     (p / 'binding.inc').write_text(
+        section(commands, 'static constexpr unsigned kDirect4RenderStages', '\n') + '\n' +
         section(commands, 'struct Direct4Binding {', 'struct Direct4Sample') +
         section(commands, '@interface NAMDirect4ArgumentTable', 'namespace {'))
     (p / 'stage.inc').write_text(section(commands, '- (void)setArgumentTable:(id<MTL4ArgumentTable>)table atStages:',
@@ -26,7 +27,7 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
     (p / 'pipeline.inc').write_text(
         section(compiler, 'static id<MTLFunction> direct4Function', '// The blend fields') +
         section(compiler, '@interface NAMDirect4ComputePipeline', '#pragma mark - Compiler') +
-        section(compiler, 'static MTL4RenderPipelineDescriptor* direct4RenderDescriptor', 'static id<MTLRenderPipelineState> direct4RenderPipeline'))
+        section(compiler, 'static MTL4RenderPipelineDescriptor* direct4RenderDescriptor', 'static id<MTLRenderPipelineState> direct4MeshPipeline'))
     subprocess.run(['clang++', '-std=c++20', '-fobjc-arc', '-mmacosx-version-min=26.0',
                     '-Wno-deprecated-declarations', '-I', tmp, str(here / 'tables.mm'),
                     '-framework', 'Foundation', '-framework', 'Metal', '-o', str(p / 'tables')], check=True)

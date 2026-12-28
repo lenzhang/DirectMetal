@@ -76,6 +76,7 @@ struct RenderDrawRecord {
     uint8_t write_mask = 0;       // attachment 0's COMPONENT_ENABLE
     uint32_t opcode = 0;          // the draw's PM4 opcode
     uint32_t vertices = 0;        // vertices the draw asks for (zero when indirect)
+    const std::byte* arguments = nullptr; // an unindexed indirect draw's four words, where compute work of the job may still write
     uint32_t initiator = 0, instances = 0; // CP_DRAW_INDX_OFFSET's first words (zero for other draws)
     uint64_t indices = 0;         // an indexed one's index buffer, and the most indices it may read
     uint32_t index_limit = 0;
@@ -151,6 +152,13 @@ public:
     bool write_live_iova_for_test(uint64_t iova, std::span<const std::byte> bytes);
     // The words the GPU would read at `iova` now; none where no live allocation holds them all.
     std::vector<uint32_t> read_words(uint64_t iova, size_t count) const;
+    // The pages of the sparse object at `iova`, and which object and page each has (mock.hpp); memory is that object's address.
+    struct Binding {
+        uint64_t memory = 0; // Zero: none.
+        uint32_t page = 0;
+        bool operator==(const Binding&) const = default;
+    };
+    std::vector<Binding> bindings(uint64_t iova) const;
 
     // Record every render draw of each submission (RenderDrawRecord) and hand them over in submission order. Off by
     // default; a host content model turns it on before the first render.

@@ -84,7 +84,8 @@ static constexpr Object objects[] = {
     {"NAMDirectDevice", "MTLDeviceSPI"}, {"NAMDirectQueue", "MTLCommandQueueSPI"},
     {"NAMDirectCommandBuffer", "MTLCommandBufferSPI"}, {"NAMDirectRenderEncoder", "MTLRenderCommandEncoderSPI"},
     {"NAMDirectComputeEncoder", "MTLComputeCommandEncoderSPI"}, {"NAMDirectBlitEncoder", "MTLBlitCommandEncoderSPI"},
-    {"NAMDirectAccelerationEncoder", "MTLAccelerationStructureCommandEncoderSPI"}, {"NAMDirectBuffer", "MTLBufferSPI"},
+    {"NAMDirectAccelerationEncoder", "MTLAccelerationStructureCommandEncoderSPI"},
+    {"NAMDirectResourceStateEncoder", "MTLResourceStateCommandEncoderSPI"}, {"NAMDirectBuffer", "MTLBufferSPI"},
     {"NAMDirectTexture", "MTLTextureSPI"}, {"NAMDirectHeap", "MTLHeapSPI"}, {"NAMDirectSampler", "MTLSamplerStateSPI"},
     {"NAMDirectDepthStencil", "MTLDepthStencilStateSPI"}, {"NAMDirectRenderPipeline", "MTLRenderPipelineStateSPI"},
     {"NAMDirectComputePipeline", "MTLComputePipelineStateSPI"}, {"NAMDirectArgumentEncoder", "MTLArgumentEncoderSPI"},
@@ -115,11 +116,13 @@ struct Silent {
     const char* selectors;
 };
 static constexpr const char* tools = "for Apple's GPU tools, which are told there is nothing";
-static constexpr const char* noStage = "no object or mesh pipeline is created, a tile one takes no such argument, and their draws fail by name";
+static constexpr const char* noStage = "a tile pipeline takes no such argument, and no object or mesh function has a handle";
 static constexpr Silent silent[] = {
     {"NAMDirectCommandBuffer", "no deadline, dashboard or shared indirection table exists here",
      "deadlineProfile encodeDashboard* setSharedIndirectionTable: sharedIndirectionTable"},
-    {"NAMDirectRenderEncoder", noStage, "setTileVisible* setTileIntersection* setTileAcceleration* setObject* setMesh* setThreadgroupMemoryLength:offset:atIndex:"},
+    {"NAMDirectRenderEncoder", noStage, "setTileVisible* setTileIntersection* setTileAcceleration* setThreadgroupMemoryLength:offset:atIndex:"},
+    {"NAMDirectRenderEncoder", "gap: tables of visible functions for object and mesh functions",
+     "setObjectVisibleFunctionTable* setMeshVisibleFunctionTable*"},
     {"NAMDirectRenderEncoder", "supportsRaytracingFromRender is NO",
      "setVertexAccelerationStructure:atBufferIndex: setFragmentAccelerationStructure:atBufferIndex:"},
     {"NAMDirectRenderEncoder", tools, "setToolsDispatchBufferSPI:atIndex:stages:"},
@@ -370,7 +373,7 @@ static void allocated()
 - (void)fillTexture:(id)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region color:(MTLClearColor)color;
 - (void)encodeStartIf:(id)buffer offset:(NSUInteger)offset comparison:(NSUInteger)comparison referenceValue:(uint32_t)value;
 - (void)encodeConditionalAbortEvent:(id)event;
-- (id)resourceStateCommandEncoder;
+- (id)videoCommandEncoder;
 - (id)debugCommandEncoder;
 - (void)setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index;
 - (void)setPointSize:(float)size;
@@ -426,7 +429,7 @@ static void reasons()
             encodeStartIf:nil offset:0 comparison:0 referenceValue:1];
     });
     fails("encodeConditionalAbortEvent:", [](auto* commands) { [(id)commands encodeConditionalAbortEvent:nil]; });
-    fails("resourceStateCommandEncoder", [](auto* commands) { [(id)commands resourceStateCommandEncoder]; });
+    fails("videoCommandEncoder", [](auto* commands) { [(id)commands videoCommandEncoder]; });
     fails("depth bounds", [](auto* commands) {
         [encoder<NAMDirectRenderEncoder>(NAMDirectRenderEncoder.class, commands) setDepthTestMinBound:.25f maxBound:1];
     });

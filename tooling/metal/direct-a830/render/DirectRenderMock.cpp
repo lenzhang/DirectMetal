@@ -1522,6 +1522,12 @@ private:
                                  A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE__SHIFT);
         out.vertices = opcode == CP_DRAW_INDX_OFFSET ? data[2]
                      : opcode == CP_DRAW_INDX_INDIRECT ? data[3] : 0;
+        const auto multi = opcode == CP_DRAW_INDIRECT_MULTI ? multi_draw_record(data) : std::nullopt;
+        if (opcode == CP_DRAW_INDIRECT || (multi && multi->record_bytes == 16)) {
+            const auto arguments = multi ? multi->arguments : address(data.subspan(1));
+            if (const auto* v = find(views_, arguments, 16, read); v && v->object->cpu)
+                out.arguments = v->object->cpu + arguments - v->object->address;
+        }
         if (opcode == CP_DRAW_INDX_OFFSET) {
             out.initiator = data[0];
             out.instances = data[1];
@@ -2316,6 +2322,20 @@ struct GraphicsMock::State {
     }
 };
 
+std::vector<GraphicsMock::Binding> GraphicsMock::bindings(uint64_t iova) const
+{
+    auto& s = *state_;
+    std::lock_guard guard(s.mutex);
+    std::vector<Binding> result;
+    for (const auto& [handle, object] : s.objects)
+        if (object.address == iova)
+            for (const auto& page : a830::detail::mock_bindings(*s.base, handle)) {
+                const auto memory = s.objects.find(page.memory);
+                result.push_back({memory == s.objects.end() ? page.memory : memory->second.address, page.page});
+            }
+    return result;
+}
+
 GraphicsMock::GraphicsMock(bool tagged, a830::detail::MockOptions options)
     : state_(std::make_unique<State>(options)) { state_->tagged = tagged; }
 GraphicsMock::~GraphicsMock() = default;
@@ -2745,9 +2765,12 @@ IOReturn GraphicsMock::call_impl(unsigned method, const void* in, size_t in_byte
         NativeAdrenoAbiBoAlloc alloc{};
         NativeAdrenoAbiBoImport import{};
         const uint64_t alloc_id = ++s.next_alloc_id;
-        if (method == NativeAdrenoMethodBoAlloc && read_record(in, in_bytes, alloc))
-            s.objects.emplace(response.handle, Object{.bytes = alloc.bytes, .handle = response.handle,
-                                                      .alloc_id = alloc_id});
+        if (method == NativeAdrenoMethodBoAlloc && read_record(in, in_bytes, alloc)) {
+            // The GPU's view of a sparse object, which the CPU never maps.
+            const auto sparse = a830::detail::mock_bytes(*s.base, response.handle);
+            s.objects.emplace(response.handle, Object{.bytes = alloc.bytes, .cpu = sparse.data(), .cpu_bytes = sparse.size(),
+                                                      .handle = response.handle, .alloc_id = alloc_id});
+        }
         if (method == NativeAdrenoMethodBoImport && read_record(in, in_bytes, import))
             s.objects.emplace(response.handle, Object{.bytes = import.bytes,
                 .cpu = reinterpret_cast<const std::byte*>(import.address), .handle = response.handle,

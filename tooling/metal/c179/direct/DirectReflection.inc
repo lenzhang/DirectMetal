@@ -268,6 +268,8 @@ static NAMDirectStructType* directBuildStructType(NSDictionary* json)
 }
 - (NSUInteger)threadgroupMemoryAlignment { return binding.alignment; }
 - (NSUInteger)threadgroupMemoryDataSize { return binding.data_size; }
+- (NSUInteger)objectPayloadAlignment { return binding.alignment; }
+- (NSUInteger)objectPayloadDataSize { return binding.data_size; }
 - (MTLTextureType)textureType { return MTLTextureType(binding.texture_type); }
 - (MTLDataType)textureDataType { return MTLDataType(binding.data_type); }
 - (BOOL)isDepthTexture { return binding.depth; }
@@ -289,6 +291,11 @@ static NAMDirectStructType* directBuildStructType(NSDictionary* json)
 @implementation NAMDirectThreadgroupArgument
 @end
 
+@interface NAMDirectPayloadArgument : NAMDirectArgument
+@end
+@implementation NAMDirectPayloadArgument
+@end
+
 // Not in the interfaces: MTLArgument and MTLBinding declare `type` with two different enumerations.
 static void directRegisterReflectionProtocols()
 {
@@ -298,6 +305,7 @@ static void directRegisterReflectionProtocols()
         class_addProtocol(NAMDirectBufferArgument.class, @protocol(MTLBufferBinding));
         class_addProtocol(NAMDirectTextureArgument.class, @protocol(MTLTextureBinding));
         class_addProtocol(NAMDirectThreadgroupArgument.class, @protocol(MTLThreadgroupBinding));
+        class_addProtocol(NAMDirectPayloadArgument.class, @protocol(MTLObjectPayloadBinding));
     });
 }
 
@@ -319,6 +327,8 @@ static void directRegisterReflectionProtocols()
 @interface NAMDirectRenderReflection : MTLRenderPipelineReflection
 @property(nonatomic,copy) NSArray<NAMDirectArgument*>* vertexEntries;
 @property(nonatomic,copy) NSArray<NAMDirectArgument*>* fragmentEntries;
+@property(nonatomic,copy) NSArray<NAMDirectArgument*>* objectEntries;
+@property(nonatomic,copy) NSArray<NAMDirectArgument*>* meshEntries;
 @property(nonatomic,copy) NSData* vertexPluginReturnData;
 @property(nonatomic,copy) NSData* fragmentPluginReturnData;
 @end
@@ -336,8 +346,8 @@ static void directRegisterReflectionProtocols()
 - (NSArray<id<MTLBinding>>*)vertexBindings { return (NSArray*)_vertexEntries; }
 - (NSArray<id<MTLBinding>>*)fragmentBindings { return (NSArray*)_fragmentEntries; }
 - (NSArray<id<MTLBinding>>*)tileBindings { return @[]; }
-- (NSArray<id<MTLBinding>>*)objectBindings { return @[]; }
-- (NSArray<id<MTLBinding>>*)meshBindings { return @[]; }
+- (NSArray<id<MTLBinding>>*)objectBindings { return (NSArray*)_objectEntries ?: @[]; }
+- (NSArray<id<MTLBinding>>*)meshBindings { return (NSArray*)_meshEntries ?: @[]; }
 @end
 #pragma clang diagnostic pop
 
@@ -349,13 +359,14 @@ static NSArray<NAMDirectArgument*>* directBuildReflectionArguments(NSArray<NSDic
         const uint32_t kind = uint32_t(directJsonU64(b, @"type"));
         Class type = kind == MTLBindingTypeBuffer ? NAMDirectBufferArgument.class
             : kind == MTLBindingTypeThreadgroupMemory ? NAMDirectThreadgroupArgument.class
+            : kind == MTLBindingTypeObjectPayload ? NAMDirectPayloadArgument.class
             : kind == MTLBindingTypeTexture ? NAMDirectTextureArgument.class : NAMDirectArgument.class;
         auto* arg = (NAMDirectArgument*)[type new];
         arg->argumentName = b[@"name"];
         arg->sourceFunction = sourceFunction;
         arg->contents = b[@"buffer"];
         NSDictionary* texture = b[@"texture"];
-        NSDictionary* detail = arg->contents ?: b[@"threadgroup"] ?: texture;
+        NSDictionary* detail = arg->contents ?: b[@"threadgroup"] ?: b[@"payload"] ?: texture;
         arg->binding = {
             .type = kind,
             .access = uint32_t(directJsonU64(b, @"access")),

@@ -47,6 +47,7 @@ struct Object {
     uint32_t token = 0;
     bool cpu_mapped = false;
     bool read_only = false;
+    std::vector<MockPage> pages = {}; // Of a sparse object.
 
     std::span<const std::byte> data() const { return imported.empty() ? std::span(owned) : imported; }
     std::span<std::byte> data() { return imported.empty() ? std::span(owned) : imported; }
@@ -146,6 +147,7 @@ public:
             // Exercise callers' handling of optional flags.
             const NativeAdrenoAbiParams params{NativeAdrenoAbiVersion, 39, 48,
                                                 NativeAdrenoParamsHostImport | 0x80000000u |
+                                                (options_.sparse ? NativeAdrenoParamsSparse : 0u) |
                                                 (options_.submit_pin_limit << NativeAdrenoParamsPinLimitShift), object_limit};
             return reply(params);
         }
@@ -178,8 +180,13 @@ public:
             if (!read(req) || !req.bytes || req.bytes > object_limit || req.bytes % 4096 ||
                 req.align_log2 < 12 || req.align_log2 > 24)
                 return kIOReturnBadArgument;
+            const bool sparse = req.contiguous == NativeAdrenoBoAllocSparse;
+            if (sparse && !options_.sparse)
+                return kIOReturnUnsupported;
             const uint64_t handle = next_handle_++;
             auto& bo = objects_.emplace(handle, Object{std::vector<std::byte>(req.bytes)}).first->second;
+            if (sparse)
+                bo.pages.resize(req.bytes / 4096);
             auto status = reply(NativeAdrenoAbiBoAllocReply{handle});
             if (status != kIOReturnSuccess)
                 objects_.erase(handle);
@@ -234,6 +241,8 @@ public:
             auto* bo = find(req.handle);
             if (!bo || bo->token || !bo->imported.empty())
                 return kIOReturnBadArgument;
+            if (!bo->pages.empty())
+                return kIOReturnUnsupported;
             const uint32_t token = next_token_++;
             auto status = reply(NativeAdrenoAbiBoCpuMapReply{token, 0, bo->data().size()});
             if (status == kIOReturnSuccess) {
@@ -272,6 +281,44 @@ public:
             poison(*bo, false);
             objects_.erase(req.handle);
             count(&MockLedger::objects, -1);
+            return kIOReturnSuccess;
+        }
+        case NativeAdrenoMethodBoBind: {
+            NativeAdrenoAbiBoBind req{};
+            if (!options_.sparse)
+                return kIOReturnUnsupported;
+            if (!read(req) || req.reserved || !req.count || req.count > NativeAdrenoAbiMaxBindRanges)
+                return kIOReturnBadArgument;
+            auto* bo = find(req.handle);
+            auto* memory = req.memory ? find(req.memory) : nullptr;
+            if (!bo || bo->pages.empty() || !bo->address ||
+                (req.memory && (!memory || !memory->pages.empty() || !memory->imported.empty())))
+                return kIOReturnBadArgument;
+            uint64_t end = 0;
+            for (const auto& r : std::span(req.ranges, req.count)) {
+                if (r.reserved || !r.pages || r.page < end || uint64_t(r.page) + r.pages > bo->pages.size() ||
+                    (memory ? (uint64_t(r.memory_page) + r.pages) * 4096 > memory->owned.size() : r.memory_page != 0))
+                    return kIOReturnBadArgument;
+                end = uint64_t(r.page) + r.pages;
+            }
+            if (options_.busy_binds) {
+                --options_.busy_binds;
+                return kIOReturnBusy;
+            }
+            const auto bytes = [](Object& object, uint32_t page) { return object.owned.data() + size_t(page) * 4096; };
+            for (const auto& r : std::span(req.ranges, req.count))
+                for (uint32_t i = 0; i < r.pages; ++i) {
+                    auto& bound = bo->pages[r.page + i];
+                    if (auto* old = bound.memory ? find(bound.memory) : nullptr)
+                        std::memcpy(bytes(*old, bound.page), bytes(*bo, r.page + i), 4096);
+                    bound = {};
+                    std::memset(bytes(*bo, r.page + i), 0, 4096);
+                }
+            for (const auto& r : std::span(req.ranges, req.count))
+                for (uint32_t i = 0; memory && i < r.pages; ++i) {
+                    bo->pages[r.page + i] = {req.memory, r.memory_page + i};
+                    std::memcpy(bytes(*bo, r.page + i), bytes(*memory, r.memory_page + i), 4096);
+                }
             return kIOReturnSuccess;
         }
         case NativeAdrenoMethodSubmitJob:
@@ -320,6 +367,20 @@ public:
         poison(*bo, true);
         count(&MockLedger::cpu_maps, -1);
         return kIOReturnSuccess;
+    }
+
+    std::vector<MockPage> bindings(uint64_t handle)
+    {
+        std::lock_guard guard(mutex_);
+        const auto* bo = find(handle);
+        return bo ? bo->pages : std::vector<MockPage>{};
+    }
+
+    std::span<std::byte> bytes(uint64_t handle)
+    {
+        std::lock_guard guard(mutex_);
+        auto* bo = find(handle);
+        return bo && !bo->pages.empty() ? bo->data() : std::span<std::byte>{};
     }
 
 private:
@@ -1468,6 +1529,9 @@ std::shared_ptr<Transport> make_mock(MockOptions options)
 {
     return std::make_shared<MockTransport>(options);
 }
+
+std::vector<MockPage> mock_bindings(Transport& mock, uint64_t handle) { return static_cast<MockTransport&>(mock).bindings(handle); }
+std::span<std::byte> mock_bytes(Transport& mock, uint64_t handle) { return static_cast<MockTransport&>(mock).bytes(handle); }
 
 std::shared_ptr<Transport> make_counting_mock(MockOptions options, MockPm4Stats& stats)
 {

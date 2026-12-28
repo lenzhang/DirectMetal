@@ -1042,8 +1042,12 @@ static void directRetainHeapLeases(id object, std::vector<std::shared_ptr<void>>
 // The command buffer and any unretired GPU work share these references.
 // Retire CPU access dependencies before the last resource owner can run a
 // deallocator that reads the command's output.
+struct DirectMeshMemory;   // DirectMesh.inc
+static std::shared_ptr<DirectMeshMemory> directNewMeshMemory();
+static NSString* directMeshFailure(DirectMeshMemory& memory);
 struct DirectCommandResidency {
     DirectSurfaceUses surfaces;
+    std::shared_ptr<DirectMeshMemory> mesh;   // from the first mesh draw on
     NSSet* resources;
     std::vector<DirectResidentSet> resident;
     std::vector<std::shared_ptr<void>> heapLeases;
@@ -2761,6 +2765,17 @@ void DirectComputeTask::run()
         _commandArena = std::make_shared<piano::direct::DirectCommandArena>();
     return _commandArena;
 }
+- (DirectMeshMemory&)meshMemory
+{
+    @synchronized(self) {
+        if (_status >= MTLCommandBufferStatusCommitted)
+            throw std::logic_error("Direct mesh draw in a committed command buffer");
+        auto& memory = _commandResidency->mesh;
+        if (!memory)
+            memory = directNewMeshMemory();
+        return *memory;
+    }
+}
 - (std::shared_ptr<render::IndexSnapshots>)indexSnapshots
 {
     @synchronized(self) {
@@ -3942,6 +3957,9 @@ struct DirectTaskResult {
 - (void)finishExecutionAt:(gpu_timing::ClockSample)clock
 {
     [self failDiscardedRender];
+    if (_commandResidency->mesh && !self.error && !gDirectDeviceState->lost)
+        if (NSString* reason = directMeshFailure(*_commandResidency->mesh))
+            [self fail:reason];
     // Not while some of its work may still run.
     _dropped &= !gDirectDeviceState->lost && !_commandResidency->pendingTasks && [self renderCompletionReady];
     if (_signalAtRetirement && !self.error && !gDirectDeviceState->lost) {
@@ -4644,11 +4662,11 @@ static bool directEncoderWritesResources(SEL selector)
     static constexpr std::string_view writers[] = {
         "dispatchThreadsPerTile:",
         "dispatchThreadsPerTile:inRegion:",
+        "dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:",
+        "dispatchThreadsPerTile:inRegion:withRenderTargetArrayIndex:withCondition:",
+        "dispatchThreadsPerTile:withCondition:",
         "drawPrimitives:indirectBuffer:indirectBufferOffset:",
         "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
-        "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-        "drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
-        "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
         "executeCommandsInBuffer:withRange:",
         "executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:",
     };
@@ -4863,6 +4881,7 @@ const unsigned char* directFetchKeySeed(const void* owner, std::span<const std::
 @property(nonatomic,copy) NSArray<NAMDirectFunction*>* binaryFunctions;
 @property(nonatomic,copy) NSArray<NAMDirectDynamicLibrary*>* preloadedLibraries;
 @property(nonatomic,copy) NSData* tileInputs;   // LinkedAirVisibility::tile_inputs, for a tile function
+@property(nonatomic,copy) NSData* meshInputs;   // LinkedAirVisibility::mesh_inputs, for a mesh function behind an object function
 @property(nonatomic) native::ComputePipelineInfo computeInfo;
 - (void)queryInfoWithMaxThreads:(uint32_t)maxThreads archive:(const native::DirectShaderArchiveAccess&)archive;
 - (native::Pipeline)variant:(native::Size)local fullThreadgroups:(bool)fullThreadgroups;
@@ -4908,6 +4927,9 @@ static auto withComputeAir(NAMDirectComputePipeline* pipeline, auto consume)
             if (NSData* tile = pipeline.tileInputs)
                 links.push_back({{static_cast<const std::byte*>(tile.bytes), tile.length}, "tile", "", {},
                                  native::LinkedAirVisibility::tile_inputs});
+            if (NSData* mesh = pipeline.meshInputs)
+                links.push_back({{static_cast<const std::byte*>(mesh.bytes), mesh.length}, "mesh", "", {},
+                                 native::LinkedAirVisibility::mesh_inputs});
             return consume(bytes, entry, constants, links);
         });
 }
@@ -5725,7 +5747,8 @@ static constexpr std::array<uint8_t, 4> directArchiveMagic{'P', 'D', 'A', '3'};
 static constexpr NSUInteger directArchiveMaxShaders = 65536;
 
 static NAMDirectComputePipeline* makeDirectComputePipeline(id<MTLDevice> device, MTLComputePipelineDescriptor*,
-                                                           const native::DirectShaderArchiveAccess&, NSData* tileInputs = nil);
+                                                           const native::DirectShaderArchiveAccess&, NSData* tileInputs = nil,
+                                                           MTLFunctionType type = MTLFunctionTypeKernel, NSData* meshInputs = nil);
 static id<MTLRenderPipelineState> makeRenderPipeline(id<MTLDevice> device, MTLRenderPipelineDescriptor*,
                                                      const native::DirectShaderArchiveAccess&);
 

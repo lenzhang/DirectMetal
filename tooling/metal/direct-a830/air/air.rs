@@ -6,11 +6,11 @@ use metal2vulkan::device::{
     ApiVersion, Device, DeviceDescription, FormatProperties, Independence, VkExtension, VkFeature,
 };
 use metal2vulkan::error::{Error, RuntimeInput};
-use metal2vulkan::library::{DynamicLibrary, FunctionConstantValue, FunctionConstantValues, Library};
+use metal2vulkan::library::{DynamicLibrary, FunctionConstantValue, FunctionConstantValues, FunctionStage, Library};
 use metal2vulkan::metal::{DataType, PixelFormat, TextureType};
 use metal2vulkan::pipeline::{
     Axis, BindingSource, BufferForm, BufferKind, ComputePipeline, ComputePipelineDescriptor, DescriptorView, FunctionDescriptor,
-    HandleClass, ImageAccess, LinkedFunction, LinkedFunctions, LoweringInputs, PushField, PushLoc, RuntimeFact,
+    HandleClass, ImageAccess, LinkedFunction, LinkedFunctions, LoweringInputs, MeshFunctionFacts, PushField, PushLoc, RuntimeFact,
     SampledType, SamplerRef, SlotClass, SlotInterface, SlotRef,
     SpecKey, Stage, StageSource, SyntheticBinding, TileRenderPipelineDescriptor, Window,
 };
@@ -36,6 +36,11 @@ pub struct ComputeCaps {
     shared_bytes: u32,
     native_subgroup_size: u32,
     max_subgroups: u32,
+}
+
+impl ComputeCaps {
+    /// For the compute functions of a graphics pipeline, whose code the compute compiler makes elsewhere.
+    pub(crate) const UNSIZED: Self = Self { shared_bytes: 32 * 1024, native_subgroup_size: 0, max_subgroups: 0 };
 }
 
 #[repr(u32)]
@@ -107,6 +112,8 @@ enum PushKind {
     Zero,
     ExecutionStatus,
     GuestBase,
+    /// The dispatch's render area: word 0 is the layers a mesh draw's pass renders, word 1 its viewports.
+    RenderArea,
 }
 
 #[repr(C)]
@@ -171,6 +178,26 @@ pub struct AirLink {
 /// The visibility of the link record that makes the kernel a tile function. Its input is eight little-endian words, the
 /// raw pixel format of each color attachment (0 for none), and one more, `threadgroupSizeMatchesTileSize`.
 const TILE_LINK: u32 = 4;
+
+/// The visibility of the link record of a mesh function drawn behind an object function. Its input is one
+/// little-endian word, the bytes of the object function's payload.
+const MESH_LINK: u32 = 5;
+/// The slots an object or mesh function finds its draw's two buffers in (`SyntheticBinding::MeshRecords` and
+/// `MeshWork`). A function that uses one of them itself is refused.
+pub(crate) const MESH_RECORDS_SLOT: u32 = 29;
+pub(crate) const MESH_WORK_SLOT: u32 = 30;
+
+unsafe fn mesh_link(linked: *const AirLink, linked_count: usize) -> Result<Option<u32>, String> {
+    if linked_count == 0 {
+        return Ok(None);
+    }
+    let Some(link) = unsafe { slice::from_raw_parts(linked, linked_count) }.iter().find(|link| link.visibility == MESH_LINK)
+    else { return Ok(None) };
+    if link.bytes != 4 {
+        return Err("invalid mesh function inputs".into());
+    }
+    Ok(Some(u32::from_le_bytes(std::array::from_fn(|byte| unsafe { *link.input.add(byte) }))))
+}
 
 struct TileInputs {
     formats: [Option<PixelFormat>; 8],
@@ -338,14 +365,8 @@ fn narrow_storage_slots(pipeline: &ComputePipeline) -> std::collections::BTreeSe
         }).collect()
 }
 
-fn compile_pipeline(
-    mut function: FunctionDescriptor,
-    tile: Option<&TileInputs>,
-    raytracing: bool,
-    max_threads: u32,
-    caps: ComputeCaps,
-    full_subgroups: bool,
-) -> Result<ComputePipeline, String> {
+/// What this GPU and its compute compiler offer a compute function.
+pub(crate) fn compute_description(raytracing: bool, caps: ComputeCaps, full_subgroups: bool) -> DeviceDescription {
     let mut desc = DeviceDescription::new(ApiVersion::V1_2);
     desc.features
         .extend([
@@ -383,6 +404,7 @@ fn compile_pipeline(
             VkFeature::Maintenance8,
             // min_lod_clamp() of a sample call: ir3 has the operand (nir_tex_src_min_lod), as Turnip answers.
             VkFeature::ShaderResourceMinLod,
+            VkFeature::ShaderResourceResidency,
             // dfdx and dfdy in a kernel (VFX's vfx_ssao_trace): the quad is four consecutive threads, which ir3's
             // derivatives take from the lanes in linear order (force_linear_dispatch, as Turnip answers).
             VkFeature::ComputeDerivativeGroupLinear,
@@ -523,14 +545,45 @@ fn compile_pipeline(
         | metal2vulkan::vk::SubgroupFeatureFlags::SHUFFLE
         | metal2vulkan::vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE
         | metal2vulkan::vk::SubgroupFeatureFlags::CLUSTERED;
+    desc
+}
+
+fn compile_pipeline(
+    mut function: FunctionDescriptor,
+    tile: Option<&TileInputs>,
+    object_payload: Option<u32>,
+    raytracing: bool,
+    max_threads: u32,
+    caps: ComputeCaps,
+    full_subgroups: bool,
+) -> Result<(ComputePipeline, MeshFunctionFacts), String> {
+    let metal_stage = match function.function.info().stage {
+        FunctionStage::Object => Stage::Object,
+        FunctionStage::Mesh => Stage::Mesh,
+        _ => Stage::Kernel,
+    };
+    let facts = std::cell::Cell::new(MeshFunctionFacts::default());
+    let mut desc = compute_description(raytracing, caps, full_subgroups);
+    if metal_stage != Stage::Kernel {
+        // What the vertex stage that draws a mesh function's records can export (gfx/air.rs).
+        desc.features.extend([VkFeature::ShaderOutputLayer, VkFeature::ShaderOutputViewportIndex,
+                              VkFeature::ShaderClipDistance, VkFeature::ShaderCullDistance]);
+        desc.limits.max_clip_distances = 8;
+        desc.limits.max_cull_distances = 8;
+        desc.limits.max_combined_clip_and_cull_distances = 8;
+        desc.limits.max_vertex_output_components = 124;
+        desc.limits.max_fragment_input_components = 124;
+    }
     let device = Device::new(desc, crate::gfx::device_policy()).map_err(|e| e.to_string())?;
     let budget = Budget::with_deadline(Instant::now().checked_add(Duration::from_secs(20)));
     let mut inputs = LoweringInputs::new();
     inputs.psb_slots.extend((0..METAL_BUFFER_SLOTS).map(|index| SlotRef {
-        stage: Stage::Kernel,
+        stage: metal_stage,
         class: SlotClass::Buffer,
         index,
     }));
+    inputs.object_payload = object_payload;
+    inputs.own_push_window = metal_stage != Stage::Kernel;
     if let Some(tile) = tile {
         inputs.tile_attachments = Some(tile.formats.iter().zip(0u32..)
             .filter_map(|(format, color)| Some((color, (*format)?))).collect());
@@ -574,6 +627,11 @@ fn compile_pipeline(
         !prefer_descriptor
     });
     let compile_pipeline = |compiled| {
+        if metal_stage != Stage::Kernel {
+            let (pipeline, found) = device.link_mesh_function(&compiled, (max_threads != 0).then_some(max_threads))?;
+            facts.set(found);
+            return Ok(pipeline);
+        }
         if let Some(tile) = tile {
             let mut descriptor = TileRenderPipelineDescriptor::new(StageSource::Compiled(compiled));
             descriptor.color_attachment_formats = tile.formats;
@@ -617,31 +675,34 @@ fn compile_pipeline(
     const OP_ATOMIC_OR: u32 = 241;
     if partial.is_empty() ||
         !spirv_instructions(&original).any(|(op, _)| matches!(op, OP_ATOMIC_AND | OP_ATOMIC_OR)) {
-        return Ok(original);
+        return Ok((original, facts.get()));
     }
     let mut probe = inputs.clone();
     probe.psb_slots.retain(|slot| !partial.contains(slot));
-    let Some(candidate) = mixed(&probe) else { return Ok(original) };
+    let Some(candidate) = mixed(&probe) else { return Ok((original, facts.get())) };
     let narrow = narrow_storage_slots(&candidate);
     if partial.iter().all(|slot| narrow.contains(slot)) {
-        Ok(candidate)
+        Ok((candidate, facts.get()))
     } else if partial.iter().any(|slot| narrow.contains(slot)) {
         // A kernel can update narrow elements and independent whole words.
         inputs.psb_slots.retain(|slot| !narrow.contains(slot));
-        Ok(mixed(&inputs).unwrap_or(original))
+        Ok((mixed(&inputs).unwrap_or(original), facts.get()))
     } else {
-        Ok(original)
+        Ok((original, facts.get()))
     }
 }
 
 fn translate(
     pipeline: ComputePipeline,
+    metal_stage: Stage,
     local: &[u32; 3],
     raytracing: bool,
     consume: impl FnOnce(&[u32], &CStr, &AirAbi) -> i32,
 ) -> Result<i32, String> {
     let mut rt_slots = Vec::new();
     let tile_function = pipeline.dependencies.iter().any(|d| d.fact == RuntimeFact::TileFunction);
+    let mesh_function = matches!(metal_stage, Stage::Object | Stage::Mesh);
+    let mut mesh_slots = 0u32;
     let mut blob_binding = u32::MAX;
     let mut descriptors = Vec::new();
     let mut storage_bindings = [0u32; METAL_BUFFER_SLOTS as usize];
@@ -715,6 +776,16 @@ fn translate(
                 BindingSource::Synthetic { binding: SyntheticBinding::ConstantBlob, .. }
                  => {
                     blob_binding = descriptor.binding;
+                    continue;
+                }
+                BindingSource::Synthetic { binding: binding @ (SyntheticBinding::MeshRecords | SyntheticBinding::MeshWork), .. }
+                    if mesh_function && descriptor.ty == vk::DescriptorType::STORAGE_BUFFER => {
+                    let slot = if binding == SyntheticBinding::MeshRecords { MESH_RECORDS_SLOT } else { MESH_WORK_SLOT };
+                    if storage_bindings[slot as usize] != 0 {
+                        return Err(format!("an object or mesh function that uses buffer {slot} is not implemented"));
+                    }
+                    storage_bindings[slot as usize] = descriptor.binding + 1;
+                    mesh_slots |= 1 << slot;
                     continue;
                 }
                 BindingSource::TileAttachment(color) if color < 8 => {
@@ -837,6 +908,15 @@ fn translate(
         }
     }
 
+    if mesh_function {
+        let own = bindings & (1 << MESH_RECORDS_SLOT | 1 << MESH_WORK_SLOT);
+        if own != 0 {
+            return Err(format!("an object or mesh function that uses buffer {} is not implemented", own.trailing_zeros()));
+        }
+        bindings |= mesh_slots;
+        writes |= mesh_slots;
+    }
+
     let mut root_offset = u32::MAX;
     let mut region_offset = u32::MAX;
     let mut push_words = Vec::new();
@@ -860,6 +940,11 @@ fn translate(
                     push_words.push(PushWord { offset, kind: PushKind::TextureAlpha, index: slot.index, mask: u32::MAX }),
                 (PushField::Specialized(SpecKey::SamplerState { slot, fields }), PushLoc::Push { offset }) =>
                     push_words.push(PushWord { offset, kind: PushKind::SamplerState, index: slot.index, mask: fields }),
+                (PushField::RenderTargetArrayLength, PushLoc::Push { offset }) =>
+                    push_words.push(PushWord { offset, kind: PushKind::RenderArea, index: 0, mask: u32::MAX }),
+                (PushField::ViewportCount, PushLoc::Push { offset }) =>
+                    push_words.push(PushWord { offset, kind: PushKind::RenderArea, index: 1, mask: u32::MAX }),
+                (other, _) if mesh_function => return Err(format!("unsupported object or mesh push field {other:?}")),
                 _ => {}
             }
         }
@@ -895,16 +980,18 @@ fn translate(
         .iter()
         .filter_map(|spec| {
             let (value, kind, index, mask) = match spec.key {
-                SpecKey::LocalSize(Axis::X) => (local[0], SpecKind::LocalX, 0, u32::MAX),
-                SpecKey::LocalSize(Axis::Y) => (local[1], SpecKind::LocalY, 0, u32::MAX),
-                SpecKey::LocalSize(Axis::Z) => (local[2], SpecKind::LocalZ, 0, u32::MAX),
-                SpecKey::FlatLocalSize => (local.iter().product(), SpecKind::FlatLocal, 0, u32::MAX),
-                SpecKey::MultiRegion => (0, SpecKind::Region, 0, u32::MAX),
+                SpecKey::LocalSize(Axis::X) | SpecKey::ObjectLocalSize(Axis::X) => (local[0], SpecKind::LocalX, 0, u32::MAX),
+                SpecKey::LocalSize(Axis::Y) | SpecKey::ObjectLocalSize(Axis::Y) => (local[1], SpecKind::LocalY, 0, u32::MAX),
+                SpecKey::LocalSize(Axis::Z) | SpecKey::ObjectLocalSize(Axis::Z) => (local[2], SpecKind::LocalZ, 0, u32::MAX),
+                SpecKey::FlatLocalSize | SpecKey::ObjectFlatLocalSize => (local.iter().product(), SpecKind::FlatLocal, 0, u32::MAX),
+                SpecKey::MultiRegion | SpecKey::ObjectMultiRegion => (0, SpecKind::Region, 0, u32::MAX),
                 SpecKey::TgLength(index) => (0, SpecKind::ThreadgroupLength, index, u32::MAX),
                 SpecKey::OutOfBoundsAlpha(slot) => (0, SpecKind::TextureAlpha, slot.index, u32::MAX),
                 SpecKey::SamplerState { slot, fields } => (0, SpecKind::SamplerState, slot.index, fields),
                 SpecKey::ImageblockWidth => (0, SpecKind::ImageblockWidth, imageblock_cell_bytes, u32::MAX),
                 SpecKey::ImageblockHeight => (0, SpecKind::ImageblockHeight, imageblock_cell_bytes, u32::MAX),
+                // The GPU says of any texture, sparse or not, whether a texel has memory.
+                SpecKey::SparseTexture(_) => (1, SpecKind::Fixed, 0, u32::MAX),
                 SpecKey::RenderAreaWidth => (0, SpecKind::RenderAreaWidth, 0, u32::MAX),
                 SpecKey::RenderAreaHeight => (0, SpecKind::RenderAreaHeight, 0, u32::MAX),
                 SpecKey::Presence(slot)
@@ -964,7 +1051,7 @@ pub unsafe extern "C" fn piano_direct_translate_air(
         piano_direct_translate_linked_air(
             input, bytes, entry, local, raytracing, constants, constant_count,
             std::ptr::null(), 0,
-            ComputeCaps { shared_bytes: 32 * 1024, native_subgroup_size: 0, max_subgroups: 0 },
+            ComputeCaps::UNSIZED,
             consume, context, error, capacity,
         )
     }
@@ -1091,9 +1178,16 @@ pub unsafe extern "C" fn piano_direct_translate_linked_air(
             && local.iter().product::<u32>().is_multiple_of(caps.native_subgroup_size);
         let function = unsafe { linked_descriptor(input, bytes, entry, constants, constant_count, linked, linked_count) }?;
         let tile = unsafe { tile_link(linked, linked_count) }?;
-        let pipeline = compile_pipeline(function, tile.as_ref(), raytracing, 0, caps, full_subgroups)?;
+        let payload = unsafe { mesh_link(linked, linked_count) }?;
+        let metal_stage = match function.function.info().stage {
+            FunctionStage::Object => Stage::Object,
+            FunctionStage::Mesh => Stage::Mesh,
+            _ => Stage::Kernel,
+        };
+        let (pipeline, _) = compile_pipeline(function, tile.as_ref(), payload, raytracing, 0, caps, full_subgroups)?;
         translate(
             pipeline,
+            metal_stage,
             local,
             raytracing,
             |words, entry, abi| unsafe {
@@ -1109,6 +1203,13 @@ pub struct ComputeInfo {
     static_threadgroup_bytes: u32,
     max_total_threads: u32,
     thread_execution_width: u32,
+    /// Of an object or mesh function (`MeshFunctionFacts`), zero for any other.
+    payload_bytes: u32,
+    payload_words: u32,
+    group_words: u32,
+    vertices: u32,
+    primitives: u32,
+    corners: u32,
 }
 
 // Use the same AIR lowering and profile as dispatch, including linked functions
@@ -1133,12 +1234,20 @@ pub unsafe extern "C" fn piano_direct_linked_air_info(
         let function = unsafe { linked_descriptor(input, bytes, entry, constants, constant_count, linked, linked_count) }?;
         // A Metal pipeline can also be dispatched with partial subgroups.
         let tile = unsafe { tile_link(linked, linked_count) }?;
-        let info = compile_pipeline(function, tile.as_ref(), raytracing, max_threads, caps, false)?.metal_info;
+        let payload = unsafe { mesh_link(linked, linked_count) }?;
+        let (pipeline, mesh) = compile_pipeline(function, tile.as_ref(), payload, raytracing, max_threads, caps, false)?;
+        let info = pipeline.metal_info;
         unsafe {
             out.write(ComputeInfo {
                 static_threadgroup_bytes: info.static_threadgroup_memory_length,
                 max_total_threads: info.max_total_threads_per_threadgroup,
                 thread_execution_width: info.thread_execution_width,
+                payload_bytes: mesh.payload_bytes,
+                payload_words: mesh.payload_words,
+                group_words: mesh.group_words,
+                vertices: mesh.vertices,
+                primitives: mesh.primitives,
+                corners: mesh.corners,
             });
         }
         Ok(0)
@@ -1195,7 +1304,7 @@ pub(crate) unsafe fn air_links(
     let mut links = LinkedFunctions::new();
     if linked_count != 0 {
         for link in unsafe { slice::from_raw_parts(linked, linked_count) } {
-            if link.visibility == TILE_LINK {
+            if link.visibility == TILE_LINK || link.visibility == MESH_LINK {
                 continue;
             }
             if link.visibility == 3 {
@@ -1235,6 +1344,47 @@ pub unsafe extern "C" fn piano_direct_dynamic_library(
         visit(context, name.as_ptr(), name.len());
         Some(())
     }).ok().flatten().is_some()
+}
+
+/// The two passes between a mesh draw's object and mesh dispatches (`bind::mesh_scan`), as SPIR-V with entry `main` and
+/// storage buffers at bindings 0 to 3 (work, status, Metal's indirect arguments, records): the scan, or with
+/// `object_arguments` the pass that reads an indirect draw's object grid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn piano_direct_mesh_pass(
+    object_arguments: bool, context: *mut std::ffi::c_void,
+    visit: extern "C" fn(*mut std::ffi::c_void, *const u32, usize),
+) -> bool {
+    std::panic::catch_unwind(|| {
+        let device = Device::new(compute_description(false, ComputeCaps::UNSIZED, false), crate::gfx::device_policy()).ok()?;
+        let module = if object_arguments {
+            metal2vulkan::bind::mesh_object_arguments_module(&device)
+        } else {
+            metal2vulkan::bind::mesh_scan_module(&device)
+        }.ok()?;
+        visit(context, module.spirv.as_ptr(), module.spirv.len());
+        Some(())
+    }).ok().flatten().is_some()
+}
+
+/// The parameter data (`copyParameterDataToBuffer:offset:`) of a rasterization rate map that squeezes nothing, which is what
+/// a shader's `rasterization_rate_map_data` decodes. A null `out` asks for its size; 0 says that there is no such map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn piano_direct_rate_map(width: u32, height: u32, layers: u32, out: *mut u8, capacity: usize) -> usize {
+    std::panic::catch_unwind(|| {
+        use metal2vulkan::bind::{RasterizationRateMap, RateMapDescriptor, RateMapLayerDescriptor};
+        let mut descriptor = RateMapDescriptor::new([width, height]);
+        descriptor.layers = vec![RateMapLayerDescriptor::new(vec![1.0], vec![1.0]); layers as usize];
+        let map = RasterizationRateMap::new(&descriptor).ok()?;
+        let bytes = map.to_bytes();
+        if out.is_null() {
+            return Some(bytes.len());
+        }
+        if capacity < bytes.len() {
+            return None;
+        }
+        unsafe { slice::from_raw_parts_mut(out, bytes.len()) }.copy_from_slice(&bytes);
+        Some(bytes.len())
+    }).ok().flatten().unwrap_or(0)
 }
 
 // The inliner's case labels depend on the specialized AIR identity. Query

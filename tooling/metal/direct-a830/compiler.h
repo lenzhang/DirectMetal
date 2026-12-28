@@ -111,6 +111,7 @@ enum piano_direct_push_kind {
    PIANO_DIRECT_PUSH_ZERO,
    PIANO_DIRECT_PUSH_EXECUTION_STATUS,
    PIANO_DIRECT_PUSH_GUEST_BASE,
+   PIANO_DIRECT_PUSH_RENDER_AREA, /* index 0: the layers of a mesh draw's pass; 1: its viewports */
 };
 
 struct piano_direct_push_word {
@@ -311,12 +312,23 @@ struct piano_direct_linked_function {
 };
 bool piano_direct_dynamic_library(const void *input, size_t bytes, bool validate, void *context,
                                   void (*visit)(void *, const void *, size_t));
+/* The scan between a mesh draw's object and mesh dispatches, or the pass that reads an indirect draw's object grid:
+   SPIR-V, entry "main", with the work, status, arguments and records buffers at bindings 0 to 3. */
+bool piano_direct_mesh_pass(bool object_arguments, void *context, void (*visit)(void *, const uint32_t *, size_t));
+/* What a shader decodes of a rasterization rate map whose picture is as large as the screen: the bytes written, or with no
+   `out` their number. 0: no such map. */
+size_t piano_direct_rate_map(uint32_t width, uint32_t height, uint32_t layers, uint8_t *out, size_t capacity);
 uint32_t piano_direct_function_word(const struct piano_direct_linked_function *linked, size_t count,
                                     const struct piano_direct_linked_function *candidate);
 struct piano_direct_compute_info {
    uint32_t static_threadgroup_bytes;
    uint32_t max_total_threads;
    uint32_t thread_execution_width;
+   /* Of an object or mesh function, zero for any other: its payload, in bytes and in words of an object
+      threadgroup's slot of the work buffer; and one mesh threadgroup's words of records, its mesh type's
+      vertices and primitives, and the indices of one primitive. */
+   uint32_t payload_bytes, payload_words;
+   uint32_t group_words, vertices, primitives, corners;
 };
 struct piano_direct_compute_caps {
    uint32_t shared_bytes;

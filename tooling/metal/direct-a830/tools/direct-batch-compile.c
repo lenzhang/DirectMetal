@@ -82,6 +82,8 @@ static const char *stage_name(uint32_t stage)
    case 3: return "kernel";
    case 5: return "visible";
    case 6: return "intersection";
+   case 7: return "mesh";
+   case 8: return "object";
    default: return "other";
    }
 }

@@ -74,6 +74,8 @@ unsigned holdRequests;
 bool knowsShownSurfaces = true;
 unsigned shownRequests;
 unsigned failAllocAfterBlits = UINT32_MAX;
+bool busyBinds = false, deferFrees = false;
+unsigned refusedBinds = 0;
 IOReturn failSubmits = kIOReturnSuccess;
 unsigned outOfLineCalls = 0, outOfLineRefused = 0;
 // Which PianoA830 entry the simulated kernel runs: the fixed one (NativeAdrenoEntry.h, the default) or KC 678a9098's.
@@ -193,6 +195,8 @@ uint64_t noteFreed(uint64_t handle)
 // NativeAdrenoUserClient::reclaimRetired, at every call and reading: the kernel finishes the frees it took, in order.
 void finishKeptFrees()
 {
+    if (deferFrees)
+        return;
     const auto now = std::chrono::steady_clock::now();
     for (; !keptFrees.empty() && keptFrees.front().end <= now && !(dmLost && dmVmLoss); keptFrees.pop_front()) {
         const NativeAdrenoAbiBoFree request{keptFrees.front().handle};
@@ -1047,7 +1051,7 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         NativeAdrenoAbiBoFree request{};
         std::memcpy(&request, payload, sizeof(request));
         const bool busy = (gpuNsPerJob || gpuNsPerDraw) && gpuIdleAt > std::chrono::steady_clock::now();
-        if (boIova.contains(request.handle) && (busy || (dmLost && dmVmLoss))) {
+        if (boIova.contains(request.handle) && (deferFrees || busy || (dmLost && dmVmLoss))) {
             if (!output || !outputLength || *outputLength != sizeof(NativeAdrenoAbiBoFreeReply))
                 return kIOReturnBusy;
             stats.freesRefused += busy;
@@ -1094,6 +1098,10 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         if (!wait.timeout_ns && pending.front().fence == wait.fence &&
             !pending.front().sideCompute)
             gpu->retire_fence(uint32_t(wait.fence));
+    }
+    if (method == NativeAdrenoMethodBoBind && busyBinds) {
+        ++refusedBinds;
+        return kIOReturnBusy;
     }
     if (method == NativeAdrenoMethodBoAlloc && stats.blits >= failAllocAfterBlits)
         return kIOReturnNoResources;
@@ -1213,6 +1221,7 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
                 record.targetPitch = draw.target_pitch;
                 record.opcode = draw.opcode;
                 record.vertices = draw.vertices;
+                record.arguments = draw.arguments;
                 record.depthFormat = draw.depth_format;
                 record.separateStencil = draw.separate_stencil;
                 record.samples = draw.samples;
@@ -1667,6 +1676,39 @@ void piano_phase3_host_large_bo_cost(uint32_t allocNs, uint32_t freeNs)
 void piano_phase3_host_samples_per_draw(uint64_t samples)
 {
     gpu->set_samples_per_draw(samples);
+}
+
+void piano_phase3_host_defer_frees(bool enabled)
+{
+    std::lock_guard lock(mutex);
+    deferFrees = enabled;
+    finishKeptFrees();
+}
+
+unsigned piano_phase3_host_busy_binds(bool enabled)
+{
+    std::lock_guard lock(mutex);
+    busyBinds = enabled;
+    return std::exchange(refusedBinds, 0);
+}
+
+size_t piano_phase3_host_sparse_pages(uint64_t address, uint64_t* out, size_t capacity)
+{
+    const auto pages = gpu->bindings(address);
+    for (size_t i = 0; i < std::min(capacity, pages.size()); ++i)
+        out[i] = pages[i].memory ? pages[i].memory + uint64_t(pages[i].page) * 4096 : 0;
+    return pages.size();
+}
+
+bool piano_phase3_host_gpu_bytes(uint64_t address, void* bytes, size_t count, bool write)
+{
+    if (write)
+        return gpu->write_live_iova_for_test(address, {static_cast<const std::byte*>(bytes), count});
+    const auto words = gpu->read_words(address, count / 4);
+    if (count % 4 || words.size() != count / 4)
+        return false;
+    std::memcpy(bytes, words.data(), count);
+    return true;
 }
 
 void piano_phase3_host_reset_peaks()

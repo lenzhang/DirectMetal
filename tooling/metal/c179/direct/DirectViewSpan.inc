@@ -91,7 +91,7 @@ static DirectSpan directSpan(NAMDirectTexture* texture, NSUInteger level, NSUInt
     auto* buffer = owner.buffer;
     uint64_t end = plane.size_bytes();
     uint64_t allocationOffset = 0;
-    auto* heap = backing ? (NAMDirectResource*)owner.heap : nil;
+    auto* heap = backing && !owner->_sparse ? (NAMDirectResource*)owner.heap : nil;   // a sparse texture's addresses are its own
     if (backing) {
         const auto& memory = render::unwrap(backing.get());
         end = std::min(end, memory.size());

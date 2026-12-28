@@ -2,6 +2,7 @@
 #pragma once
 
 #include "DirectGraphicsXR.h"
+#include "DirectTextureClampNir.h"
 #include "nir_builder.h"
 #include "nir_lower_blend.h"
 
@@ -153,6 +154,6 @@ gfx_decode_xr_texture(nir_builder *b, nir_tex_instr *tex, enum gfx_xr_class form
     b->cursor = nir_after_instr(&tex->instr);
     const bool gather = tex->op == nir_texop_tg4;
     const bool filtered = !gather && tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms;
-    nir_def *color = gfx_decode_xr_sample(b, &tex->def, format, gather, tex->component, filtered);
-    nir_def_rewrite_uses_after(&tex->def, color);
+    nir_def *texel = gfx_texel(b, &tex->def, tex->is_sparse);
+    gfx_rewrite_texel(b, &tex->def, tex->is_sparse, gfx_decode_xr_sample(b, texel, format, gather, tex->component, filtered));
 }

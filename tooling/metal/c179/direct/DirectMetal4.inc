@@ -336,6 +336,13 @@ struct Direct4QueueOrder {
 };
 
 static id<MTLRenderPipelineState> direct4PassPipeline(id<MTLRenderPipelineState> pipeline, MTLPixelFormat depth, MTLPixelFormat stencil);
+static bool direct4IsMesh(id<MTLRenderPipelineState> pipeline);
+
+// The stages of a render encoder that have an argument table each: vertex, fragment, object, mesh.
+static constexpr unsigned kDirect4RenderStages = 4;
+static constexpr auto kDirect4MeshStages = MTLRenderStageObject | MTLRenderStageMesh;
+// Whether the process has a mesh pipeline: until then no barrier that names every stage has to order mesh functions.
+static std::atomic<bool> gDirect4Mesh{false};
 
 // Puts the recordings of one commit into its command buffer.
 struct Direct4Replay {
@@ -354,7 +361,8 @@ struct Direct4Replay {
     id<MTLComputePipelineState> kernel = nil;
     std::array<NSUInteger, native::buffer_slots> threadgroup{};
     MTLSize imageblock{};
-    std::array<Direct4Bound, 2> bound{};
+    std::array<Direct4Bound, kDirect4RenderStages> bound{};
+    bool meshMembers = false;   // the pass has named the residency sets to its mesh functions
 
     MTLRenderPassDescriptor* pass = nil;   // of the open render pass's first part
     bool split = false;
@@ -470,12 +478,12 @@ struct Direct4Replay {
         case Direct4Binding::Kind::sampler: [encoder setSamplerState:binding.object atIndex:binding.index]; break;
         }
     }
-    void encoderBarrier()
+    void encoderBarrier(MTLRenderStages afterMesh, MTLRenderStages beforeMesh)
     {
         if (render)
             [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                               afterStages:MTLRenderStageVertex | MTLRenderStageFragment
-                              beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+                               afterStages:MTLRenderStageVertex | MTLRenderStageFragment | afterMesh
+                              beforeStages:MTLRenderStageVertex | MTLRenderStageFragment | beforeMesh];
         else if (compute)
             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
         else
@@ -589,6 +597,15 @@ struct Direct4Replay {
                 [render useResource:member.object usage:member.usage stages:MTLRenderStageVertex | MTLRenderStageFragment];
         }
         bound = {};
+        meshMembers = false;
+    }
+    // Only a pass with a mesh pipeline names its residency sets to those stages.
+    void useMeshMembers()
+    {
+        if (std::exchange(meshMembers, true))
+            return;
+        for (const auto& member : members)
+            directMeshResource(render, member.object, member.usage, member.heap, kDirect4MeshStages);
     }
     // A Metal 4 render encoder starts with Metal's defaults, also when it goes on with a pass.
     void resetPass()
@@ -605,7 +622,7 @@ struct Direct4Replay {
         [render setStencilReferenceValue:0];
         [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         [render setVertexAmplificationCount:1 viewMappings:nil];
-        for (unsigned stage = 0; stage < 2; ++stage)
+        for (unsigned stage = 0; stage < kDirect4RenderStages; ++stage)
             std::exchange(bound[stage], {}).each([&](const Direct4Binding& binding) {
                 bindStage(stage, {.kind = binding.kind, .index = binding.index});
             });
@@ -614,6 +631,15 @@ struct Direct4Replay {
     {
         __unsafe_unretained NAMDirectRenderEncoder* encoder = render;
         const NSUInteger i = binding.index;
+        if (stage >= 2) {
+            const auto mesh = stage == 2 ? DirectMeshState::Object : DirectMeshState::Mesh;
+            switch (binding.kind) {
+            case Direct4Binding::Kind::buffer: [encoder setMeshStage:mesh buffer:binding.object offset:binding.offset index:i]; break;
+            case Direct4Binding::Kind::texture: [encoder setMeshStage:mesh texture:binding.object index:i]; break;
+            case Direct4Binding::Kind::sampler: [encoder setMeshStage:mesh sampler:binding.object index:i]; break;
+            }
+            return;
+        }
         switch (binding.kind) {
         case Direct4Binding::Kind::buffer:
             if (stage)
@@ -633,6 +659,8 @@ struct Direct4Replay {
     {
         try {
             [render setRenderPipelineState:direct4PassPipeline(pipeline, depth, stencil)];
+            if (render && direct4IsMesh(pipeline))
+                useMeshMembers();
         } catch (const std::exception& error) {
             fail(error.what());
         }
@@ -696,7 +724,7 @@ struct Direct4Replay {
             NSData* values = resolveSamples(heap, range);
             if (values.length != bytes)
                 throw std::runtime_error("Direct counter heap resolve failed");
-            std::memcpy(view.buffer.contents().data() + view.offset, values.bytes, bytes);
+            directStoreWords(view, values.bytes, bytes);
         } afterCompute:nullptr uploads:nullptr blits:nullptr];
         for (id<MTLFence> fence : part->updates)
             [encoder recordUpdateFence:fence];
@@ -859,8 +887,12 @@ struct Direct4Replay {
 - (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before
                 visibilityOptions:(MTL4VisibilityOptions)visibility
 {
-    if ([self records] && after && before)
-        direct4Record(*_recording, *_part, [](Direct4Replay& r) { r.encoderBarrier(); });
+    if (![self records] || !after || !before)
+        return;
+    const auto mesh = [](MTLStages stages) {   // both types have the same bits for a render stage
+        return gDirect4Mesh.load(std::memory_order_relaxed) ? MTLRenderStages(stages) & kDirect4MeshStages : MTLRenderStages(0);
+    };
+    direct4Record(*_recording, *_part, [from = mesh(after), to = mesh(before)](Direct4Replay& r) { r.encoderBarrier(from, to); });
 }
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages
 {
@@ -1111,9 +1143,9 @@ struct Direct4Replay {
 #pragma mark - Render encoders
 
 @interface NAMDirect4RenderEncoder : NAMDirect4Encoder <MTL4RenderCommandEncoder> {
-    std::array<NAMDirect4ArgumentTable*, 2> _tables;
-    std::array<Direct4Stage, 2> _bound;
-    bool _hasPipeline;
+    std::array<NAMDirect4ArgumentTable*, kDirect4RenderStages> _tables;
+    std::array<Direct4Stage, kDirect4RenderStages> _bound;
+    bool _hasPipeline, _meshPipeline;
 }
 @end
 
@@ -1126,11 +1158,12 @@ struct Direct4Replay {
         [self fail:@"foreign Metal 4 argument table"];
     else {
         // A table may cover more stages than the pipeline uses. Only the
-        // active stages consume bindings. Mesh and tile pipelines fail at creation.
-        if (stages & MTLRenderStageVertex)
-            _tables[0] = (NAMDirect4ArgumentTable*)table;
-        if (stages & MTLRenderStageFragment)
-            _tables[1] = (NAMDirect4ArgumentTable*)table;
+        // active stages consume bindings. Tile pipelines fail at creation.
+        static constexpr std::array<MTLRenderStages, kDirect4RenderStages> order{MTLRenderStageVertex, MTLRenderStageFragment,
+                                                                                 MTLRenderStageObject, MTLRenderStageMesh};
+        for (unsigned stage = 0; stage < order.size(); ++stage)
+            if (stages & order[stage])
+                _tables[stage] = (NAMDirect4ArgumentTable*)table;
     }
 }
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline
@@ -1138,6 +1171,7 @@ struct Direct4Replay {
     if (![self records])
         return;
     _hasPipeline = pipeline != nil;
+    _meshPipeline = direct4IsMesh(pipeline);
     direct4Record(*_recording, *_part, [pipeline](Direct4Replay& r) { r.setPipeline(pipeline); });
 }
 - (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap*)map
@@ -1219,7 +1253,7 @@ struct Direct4Replay {
 }
 - (void)bindTables __attribute__((objc_direct))
 {
-    for (unsigned stage = 0; stage < 2; ++stage)
+    for (unsigned stage = 0; stage < (_meshPipeline ? kDirect4RenderStages : 2); ++stage)
         _bound[stage].change(_tables[stage], [&](Direct4Binding binding) {
             direct4Record(*_recording, *_part, [stage, binding = std::move(binding)](Direct4Replay& r) {
                 r.bound[stage].keep(binding);
@@ -1311,6 +1345,28 @@ struct Direct4Replay {
     [self bindTables];
     DIRECT4_STATE(executeCommandsInBuffer:commands indirectBuffer:buffer indirectBufferOffset:offset)
 }
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+{ DIRECT4_STATE(setObjectThreadgroupMemoryLength:length atIndex:index) }
+- (void)drawMeshThreadgroups:(MTLSize)size threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
+{
+    if ([self draws])
+        DIRECT4_STATE(drawMeshThreadgroups:size threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh)
+}
+- (void)drawMeshThreads:(MTLSize)size threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh
+{
+    if ([self draws])
+        DIRECT4_STATE(drawMeshThreads:size threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh)
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerObjectThreadgroup:(MTLSize)object
+                     threadsPerMeshThreadgroup:(MTLSize)mesh
+{
+    NAMDirectBuffer* arguments = nil;
+    NSUInteger offset = 0;
+    if ([self draws] && [self address:address length:sizeof(MTLDispatchThreadgroupsIndirectArguments) name:"indirect mesh draw"
+                                 into:&arguments offset:&offset])
+        DIRECT4_STATE(drawMeshThreadgroupsWithIndirectBuffer:arguments indirectBufferOffset:offset
+                      threadsPerObjectThreadgroup:object threadsPerMeshThreadgroup:mesh)
+}
 #undef DIRECT4_STATE
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity afterStage:(MTLRenderStages)stage
                              intoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)index
@@ -1319,15 +1375,8 @@ struct Direct4Replay {
         _part->samples.push_back({(NAMDirectCounterHeap*)heap, index,
             stage & MTLRenderStageFragment ? DirectSamplePoint::end : DirectSamplePoint::vertexEnd});
 }
-// This device has no mesh and no tile shaders.
-- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index DIRECT4_REFUSED("object stage")
+// Metal 4 has no tile functions here.
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index DIRECT4_REFUSED("tile stage")
-- (void)drawMeshThreadgroups:(MTLSize)size threadsPerObjectThreadgroup:(MTLSize)object
-   threadsPerMeshThreadgroup:(MTLSize)mesh DIRECT4_REFUSED("mesh draw")
-- (void)drawMeshThreads:(MTLSize)size threadsPerObjectThreadgroup:(MTLSize)object
-    threadsPerMeshThreadgroup:(MTLSize)mesh DIRECT4_REFUSED("mesh draw")
-- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)address threadsPerObjectThreadgroup:(MTLSize)object
-                     threadsPerMeshThreadgroup:(MTLSize)mesh DIRECT4_REFUSED("mesh draw")
 - (void)dispatchThreadsPerTile:(MTLSize)size DIRECT4_REFUSED("tile dispatch")
 #undef DIRECT4_REFUSED
 @end
@@ -1768,19 +1817,104 @@ static id direct4DrawableTexture(id drawable)
     std::lock_guard lock(_mutex);
     return [(NAMDirect4CommandBuffer*)_last currentGeneration];
 }
-// This device has no sparse resources: there is nothing to map.
+// The program places the memory of placement sparse resources, in the order of the queue's work. One that is not sparse has none to
+// place; Metal gives the queue no error to report that with.
+- (void)change:(std::shared_ptr<DirectSparse>)sparse holding:(NSArray*)objects by:(dispatch_block_t)change __attribute__((objc_direct))
+{
+    std::lock_guard lock(_mutex);
+    NAMDirectCommandBuffer* work = [self workWithLogState:nil];
+    auto* encoder = (NAMDirectResourceStateEncoder*)[work resourceStateCommandEncoder];
+    [encoder change:{std::move(sparse)} by:^{
+        (void)objects;   // alive until here
+        change();
+    }];
+    [encoder endEncoding];
+    [self commitWork:work];
+}
+- (std::shared_ptr<DirectSparse>)sparseOf:(id)resource for:(SEL)selector __attribute__((objc_direct))
+{
+    std::shared_ptr<DirectSparse> sparse;
+    if ([resource isKindOfClass:NAMDirectTexture.class])
+        sparse = ((NAMDirectTexture*)resource)->_sparse;
+    else if ([resource isKindOfClass:NAMDirectBuffer.class])
+        sparse = ((NAMDirectBuffer*)resource)->_sparse;
+    if (!sparse || sparse->heap || [resource device] != self.device) {
+        [self unsupported:selector];
+        return nullptr;
+    }
+    return sparse;
+}
 - (void)updateTextureMappings:(id<MTLTexture>)texture heap:(id<MTLHeap>)heap
                    operations:(const MTL4UpdateSparseTextureMappingOperation*)operations count:(NSUInteger)count
-{ [self unsupported:_cmd]; }
+{
+    const auto sparse = [self sparseOf:texture for:_cmd];
+    if (!sparse || !count)
+        return;
+    const std::vector all(operations, operations + count);
+    const auto memory = directSparseMemory(heap);
+    auto* one = (NAMDirectTexture*)texture;
+    [self change:sparse holding:heap ? @[one, heap] : @[one] by:^{
+        for (const auto& operation : all) {
+            const auto [origin, size] = operation.textureRegion;
+            directPlaceTiles(*sparse, directTilesOf(one, directTileRegion(origin, size), operation.textureLevel, operation.textureSlice),
+                             memory, operation.mode, operation.heapOffset);
+        }
+    }];
+}
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination
                             operations:(const MTL4CopySparseTextureMappingOperation*)operations count:(NSUInteger)count
-{ [self unsupported:_cmd]; }
+{
+    const auto from = [self sparseOf:source for:_cmd], to = [self sparseOf:destination for:_cmd];
+    if (!from || !to || !count)
+        return;
+    const std::vector all(operations, operations + count);
+    auto* one = (NAMDirectTexture*)source;
+    auto* two = (NAMDirectTexture*)destination;
+    [self change:to holding:@[one, two] by:^{
+        for (const auto& operation : all) {
+            const auto [origin, size] = operation.sourceRegion;
+            directCopyTiles(*from, directTilesOf(one, directTileRegion(origin, size), operation.sourceLevel, operation.sourceSlice),
+                            *to, directTilesOf(two, directTileRegion(operation.destinationOrigin, size), operation.destinationLevel,
+                                               operation.destinationSlice));
+        }
+    }];
+}
 - (void)updateBufferMappings:(id<MTLBuffer>)buffer heap:(id<MTLHeap>)heap
                   operations:(const MTL4UpdateSparseBufferMappingOperation*)operations count:(NSUInteger)count
-{ [self unsupported:_cmd]; }
+{
+    const auto sparse = [self sparseOf:buffer for:_cmd];
+    if (!sparse || !count)
+        return;
+    const std::vector all(operations, operations + count);
+    const auto memory = directSparseMemory(heap);
+    [self change:sparse holding:heap ? @[buffer, heap] : @[buffer] by:^{
+        for (const auto& operation : all) {
+            if (const auto tiles = sparse->tiles.within(directTileRow(operation.bufferRange), 0, 0))
+                directPlaceTiles(*sparse, *tiles, memory, operation.mode, operation.heapOffset);
+            else
+                directSparseIgnored("beyond_buffer");
+        }
+    }];
+}
 - (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)source toBuffer:(id<MTLBuffer>)destination
                           operations:(const MTL4CopySparseBufferMappingOperation*)operations count:(NSUInteger)count
-{ [self unsupported:_cmd]; }
+{
+    const auto from = [self sparseOf:source for:_cmd], to = [self sparseOf:destination for:_cmd];
+    if (!from || !to || !count)
+        return;
+    const std::vector all(operations, operations + count);
+    [self change:to holding:@[source, destination] by:^{
+        for (const auto& operation : all) {
+            const auto range = operation.sourceRange;
+            const auto tiles = from->tiles.within(directTileRow(range), 0, 0);
+            const auto places = to->tiles.within(directTileRow(NSMakeRange(operation.destinationOffset, range.length)), 0, 0);
+            if (tiles && places)
+                directCopyTiles(*from, *tiles, *to, *places);
+            else
+                directSparseIgnored("beyond_buffer");
+        }
+    }];
+}
 @end
 
 API_AVAILABLE_END

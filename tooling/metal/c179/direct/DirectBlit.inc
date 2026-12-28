@@ -491,6 +491,26 @@ static bool directBlitMatch(tex::Format a, tex::Format b)
     if (!buffer || offset > buffer.length || r.size > buffer.length - offset)
         throw std::out_of_range("Direct buffer copy exceeds its storage");
     const auto view = [buffer viewAt:offset length:r.size];
+    if (buffer->_sparse && !r.raw()) {
+        // The CPU has no view of a sparse buffer, and the rows of this copy may need one: through memory that has.
+        auto* between = (NAMDirectBuffer*)[self.device newBufferWithLength:r.size options:MTLResourceStorageModeShared];
+        if (!between)
+            throw std::bad_alloc();
+        const auto rows = [&](NAMDirectBuffer* from, NSUInteger first, NAMDirectBuffer* to, NSUInteger second) {
+            for (uint32_t i = 0; i < r.images; ++i) {
+                const uint64_t at = i * r.image_pitch, bytes = (r.rows - 1) * r.pitch + r.row_bytes;
+                [self recordBlit:render::Blit{[from viewAt:first + at length:bytes], [to viewAt:second + at length:bytes],
+                                             r.row_bytes, r.rows, u32(r.pitch), u32(r.pitch), 0, true}
+                          source:from destination:to];
+            }
+        };
+        if (upload)
+            rows(buffer, offset, between, 0);
+        [self transfer:texture region:r buffer:between offset:0 upload:upload];
+        if (!upload)
+            rows(between, 0, buffer, offset);
+        return;
+    }
     const render::BufferView plane{render::unwrap(texture->backing.get()), r.main.offset};
     if (r.raw() && [self encodeRows:r from:(upload ? view : plane) to:(upload ? plane : view)
                         sourcePitch:(upload ? r.pitch : r.main.pitch) destinationPitch:(upload ? r.main.pitch : r.pitch)
@@ -600,6 +620,18 @@ static bool directBlitMatch(tex::Format a, tex::Format b)
 }
 - (void)fillOnCPU:(NAMDirectBuffer*)dst range:(NSRange)range pattern:(uint32_t)pattern
 {
+    if (dst->_sparse) {
+        // No CPU view: the GPU copies the pattern there.
+        auto* filled = (NAMDirectBuffer*)[self.device newBufferWithLength:range.length options:MTLResourceStorageModeShared];
+        if (!filled)
+            throw std::bad_alloc();
+        if (range.length) {
+            piano::a830::fill_mapped(filled.contents, pattern, range.length);
+            [self recordBlit:render::Blit{[filled viewAt:0 length:range.length], [dst viewAt:range.location length:range.length],
+                                         u32(range.length), 1, 0, 0, 0, true} source:filled destination:dst];
+        }
+        return;
+    }
     [self.commandBuffer holdReference:dst];
     [self.commandBuffer trackRange:[dst directRange].region(range.location, range.length) write:true];
     const auto view = [dst viewAt:range.location length:range.length];
@@ -1078,7 +1110,7 @@ static bool directBlitMatch(tex::Format a, tex::Format b)
             NSData* values = resolveSamples(samples, range);
             if (!values || values.length != bytes)
                 throw std::runtime_error("Direct counter resolve failed");
-            std::memcpy(view.buffer.contents().data() + view.offset, values.bytes, bytes);
+            directStoreWords(view, values.bytes, bytes);
         } afterCompute:nullptr uploads:nullptr blits:&_operations];
     } catch (const std::exception& error) {
         [self fail:@(error.what())];

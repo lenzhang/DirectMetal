@@ -421,12 +421,13 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     struct lowering *lower = state;
     switch (intr->intrinsic) {
     case nir_intrinsic_image_deref_load:
+    case nir_intrinsic_image_deref_sparse_load:
     case nir_intrinsic_image_deref_store:
     case nir_intrinsic_image_deref_size:
     case nir_intrinsic_image_deref_samples:
         break;
     default:
-        /* Any other access through an image variable (atomics, sparse loads) stays unlowered. */
+        /* Any other access through an image variable (atomics) stays unlowered. */
         if (!strncmp(nir_intrinsic_infos[intr->intrinsic].name, "image_deref_", strlen("image_deref_")))
             lower->unsupported = true;
         return false;

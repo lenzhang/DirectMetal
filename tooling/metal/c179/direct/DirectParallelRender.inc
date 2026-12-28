@@ -21,6 +21,7 @@
     for (unsigned stage = 0; stage < 2; ++stage)
         _looksUpTextures[stage] = _looksUpTextures[stage] || part->_looksUpTextures[stage];
     readsAttachment = readsAttachment || part->readsAttachment;
+    directTakeMesh(self, part);
     _diagnosed = _diagnosed || part->_diagnosed;
     _executes = _executes || part->_executes;
     _recordedDraws += part->_recordedDraws;

@@ -155,6 +155,10 @@ struct piano_render_pass_desc {
      * each sample in [0, 1) pixel units. Count 0 keeps the standard positions; at most 8. */
     uint32_t sample_position_count;
     float sample_positions[8][2];
+    /* Fragment sizes: a byte (width log2 << 2 | height log2, each at most 2) for each 8 by 8 pixels. No buffer:
+     * a fragment for each pixel. */
+    struct piano_render_view shading_rates;
+    uint32_t rates_width, rates_height, rates_pitch; /* Texels, and bytes in multiples of 64. */
 };
 
 struct piano_render_texture_desc {
@@ -177,7 +181,9 @@ struct piano_render_texture_desc {
     /* tex::TextureType + 1 the shader samples when its cube class differs from the root's `type`: a face of a cube
        as a 2D array, six layers of a 2D array as a cube. Zero samples as `type`. */
     uint32_t view_type;
-    uint32_t reserved; /* Zero. Leaves no padding: piano_render_set_texture compares descriptors as bytes. */
+    /* Nonzero: the small levels are tiled too, tex::TextureSpec::every_level_tiled. A whole word leaves no padding:
+     * piano_render_set_texture compares descriptors as bytes. */
+    uint32_t every_level_tiled;
 };
 
 struct piano_render_texel_buffer_desc {

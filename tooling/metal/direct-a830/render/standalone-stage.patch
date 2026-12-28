@@ -1,7 +1,7 @@
 diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulkan/src/pipeline/compile/api.rs
 --- a/crates/metal2vulkan/src/pipeline/compile/api.rs
 +++ b/crates/metal2vulkan/src/pipeline/compile/api.rs
-@@ -1462,3 +1462,27 @@
+@@ -1462,3 +1462,81 @@
 +impl DeviceProfile {
 +    /// Relocate one compiled function and return its native compiler inputs.
 +    pub fn link_standalone_stage(
@@ -26,6 +26,72 @@ diff --git a/crates/metal2vulkan/src/pipeline/compile/api.rs b/crates/metal2vulk
 +    }
 +}
 +
++/// What the caller of an emulated object or mesh function alone has to know to run its draws.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct MeshFunctionFacts {
++    /// The payload arena's bytes: an object function's is its mesh function's `object_payload`.
++    pub payload_bytes: u32,
++    /// The payload's words in an object threadgroup's slot of the work buffer.
++    pub payload_words: u32,
++    /// One mesh threadgroup's words of records, and the mesh type's `NV` and `NP` (0 for an
++    /// object function), and the indices of one primitive.
++    pub group_words: u32,
++    pub vertices: u32,
++    pub primitives: u32,
++    pub corners: u32,
++}
++
++impl Device {
++    /// Link one compiled object or mesh function alone, as the compute module that runs its part
++    /// of an emulated mesh draw (`lower::mesh`).
++    pub fn link_mesh_function(
++        &self,
++        function: &CompiledFunction,
++        max_threads: Option<u32>,
++    ) -> Result<(ComputePipeline, MeshFunctionFacts), Error> {
++        let a = function.artifact();
++        let (stage, layout, interface) = self.profile().link_standalone_stage(function)?;
++        let mut facts = MeshFunctionFacts {
++            payload_bytes: a.interface.payload.unwrap_or(0),
++            payload_words: a.interface.emulated_payload.unwrap_or(0),
++            ..MeshFunctionFacts::default()
++        };
++        if let Some(records) = &a.interface.mesh_records {
++            facts.group_words = u32::try_from(records.group_words())
++                .map_err(|_| invariant("a mesh threadgroup's records past the word range"))?;
++            facts.vertices = records.vertices;
++            facts.primitives = records.primitives;
++            facts.corners = records.corners;
++        }
++        let profile = self.profile_fingerprint();
++        let fields = format!("standalone {max_threads:?}");
++        let pipeline = ComputePipeline {
++            key: pipeline_key(b"mesh-function", &profile, &[a.key], &fields),
++            profile,
++            stage,
++            layout,
++            dependencies: dependencies(&[a], self),
++            interface,
++            metal_info: self.metal_info(function, max_threads, false),
++            requirements: a.requirements.clone(),
++            variant_bits: a.variant_bits,
++        };
++        Ok((pipeline, facts))
++    }
++}
++
  /// Stage `i` of a linked pipeline as its final module.
  fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<StageModule, Error> {
      let a = c.artifact();
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -139,7 +139,7 @@
+ pub use table::FunctionHandle;
+ // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts and their
+ // mechanisms, and the link symbols artifacts, layouts, and plans name.
+-pub use compile::api::{CompileReport, RenderPipelineKeys};
++pub use compile::api::{CompileReport, MeshFunctionFacts, RenderPipelineKeys};
+ // Translating one entry of a bare module.
+ pub use compile::{
+     EntryDescriptor, EntryPlan, EntryRef, LinkedSource, StageEntries, StandaloneModule,

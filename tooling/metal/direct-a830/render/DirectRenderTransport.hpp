@@ -8,6 +8,7 @@
 #include "../transport.hpp"
 #include "DirectPerfProfile.hpp"
 #include "../HostImport.hpp"
+#include "../tex/SparseTiles.hpp"
 #include "../RegisterTable.hpp"
 #include "../WordStream.hpp"
 #include "../sysmem/DirectSysmemPass.hpp"
@@ -44,7 +45,11 @@ struct Memory {
     void release(uint64_t address, uint64_t length);
     // Gives one BO (the list's only node) to the kernel. One that unfinished jobs can reach is the kernel's to finish; only its
     // addresses stay out of free_ranges until the progress page says it did.
-    void free_bo(std::list<BoRelease>& bo) noexcept;
+    void free_bo(std::list<BoRelease>& bo, std::atomic<uint64_t>* sparse_sequence) noexcept;
+    bool reclaimed(uint64_t sequence) const noexcept
+    {
+        return !sequence || (progress && __atomic_load_n(&progress->reclaimed, __ATOMIC_ACQUIRE) >= sequence);
+    }
     // The kernel already published this fence's success. Otherwise WaitFence has the outcome.
     bool completed(uint64_t queue, uint64_t fence) const noexcept
     {
@@ -76,6 +81,7 @@ struct Allocation {
     uint64_t handle = 0, address = 0, mapped = 0, length = 0, tag = 0;
     uint32_t token = 0;
     bool imported = false, read_only = false, transient = false;
+    bool sparse = false; // Addresses that get memory page by page (Device::bind_pages), and no CPU view.
     // Taken by an UploadArena stream (its bytes are charged once by UploadArena::claim).
     bool arena = false;
     // Render queue lock. Several chunks and fences can pin the same backing.
@@ -84,6 +90,7 @@ struct Allocation {
     uint64_t named_by = 0; // The last batched job whose manifest names this BO (its manifest_seq).
     // Reserve the release record before acquiring a kernel handle.
     std::list<BoRelease> deferred_free;
+    std::shared_ptr<std::atomic<uint64_t>> sparse_sequence; // Until BoFree succeeds the heap cannot reuse any remaining tiles.
     ~Allocation();
 };
 
@@ -540,6 +547,11 @@ struct Device {
                                          std::shared_ptr<const void> owner = {},
                                          bool read_only = false, uint64_t tag = 0,
                                          IovaPlacement placement = IovaPlacement::Low, bool linear_image = false);
+    bool sparse_supported() const { return memory->params.flags & NativeAdrenoParamsSparse; }
+    std::shared_ptr<Allocation> allocate_sparse(uint64_t count);
+    // Pages of a sparse allocation, ascending, get those of `source` from its page `first` on, or none without a source. The
+    // caller has waited for the jobs that use them.
+    void bind_pages(const Allocation& sparse, const Allocation* source, uint32_t first, std::span<const tex::PagePair> pages);
     std::shared_ptr<Allocation> allocate_transient(Chunk& chunk, uint64_t count, bool single_ib = false);
     // For an optional mapping: empty when the BO limit, aperture or memory cannot hold it.
     std::shared_ptr<Allocation> try_allocate_transient(Chunk& chunk, uint64_t count, bool single_ib = false);

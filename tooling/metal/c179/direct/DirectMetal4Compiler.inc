@@ -9,8 +9,8 @@
 //    pixel format cannot draw: a commit that does fails by that name.
 //  - Compiler tasks (NAMDirect4CompilerTask).
 //
-// Archives, pipeline data sets, separately compiled binary functions, mesh, tile and machine learning
-// pipelines are refused with an error.
+// Archives, pipeline data sets, separately compiled binary functions, tile and machine learning
+// pipelines are refused with an error, and so is a mesh pipeline with open fields.
 
 API_AVAILABLE_BEGIN(macos(26.0))
 
@@ -178,6 +178,52 @@ static bool direct4IsOpen(MTL4RenderPipelineColorAttachmentDescriptor* a)
 }
 @end
 
+// The same for a mesh pipeline, whose draws take one from the device in every pass.
+@interface NAMDirect4MeshPipeline : NAMDirectRenderPipeline {
+@public
+    MTL4MeshRenderPipelineDescriptor* _source;
+    MTLMeshRenderPipelineDescriptor* _metal3;
+    MTLRenderPipelineReflection* _reflected;
+    NAMDirectMeshPipeline* _general;   // without depth and stencil: made first, for the pipeline's answers
+    std::mutex _passMutex;
+    std::map<std::pair<MTLPixelFormat, MTLPixelFormat>, NAMDirectMeshPipeline*> _passPipelines;
+}
+@end
+@implementation NAMDirect4MeshPipeline
+- (id)reflection { return _reflected; }
+- (MTL4PipelineDescriptor*)newRenderPipelineDescriptorForSpecialization { return [_source copy]; }
+// Throws.
+- (NAMDirectMeshPipeline*)pipelineForDepth:(MTLPixelFormat)depth stencil:(MTLPixelFormat)stencil __attribute__((objc_direct))
+{
+    if (_general && depth == MTLPixelFormatInvalid && stencil == MTLPixelFormatInvalid)
+        return _general;
+    std::lock_guard lock(_passMutex);
+    auto& made = _passPipelines[{depth, stencil}];
+    if (!made) {
+        MTLMeshRenderPipelineDescriptor* descriptor = [_metal3 copy];
+        descriptor.depthAttachmentPixelFormat = depth;
+        descriptor.stencilAttachmentPixelFormat = stencil;
+        const auto options = _general ? MTLPipelineOptionNone : direct4Options(_source.options);
+        MTLRenderPipelineReflection* reflection = nil;
+        NSError* error = nil;
+        made = (NAMDirectMeshPipeline*)[self.device newRenderPipelineStateWithMeshDescriptor:descriptor options:options
+                                            reflection:options ? &reflection : nullptr error:&error];
+        if (!made)
+            direct4Throw(error, "Metal 4 mesh pipeline failed");
+        if (!_general)
+            _reflected = reflection;
+    }
+    return made;
+}
+- (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return _general.maxTotalThreadgroupsPerMeshGrid; }
+- (NSUInteger)maxTotalThreadsPerMeshThreadgroup { return _general.maxTotalThreadsPerMeshThreadgroup; }
+- (NSUInteger)maxTotalThreadsPerObjectThreadgroup { return _general.maxTotalThreadsPerObjectThreadgroup; }
+- (NSUInteger)meshThreadExecutionWidth { return _general.meshThreadExecutionWidth; }
+- (NSUInteger)objectThreadExecutionWidth { return _general.objectThreadExecutionWidth; }
+- (MTLSize)requiredThreadsPerMeshThreadgroup { return _source.requiredThreadsPerMeshThreadgroup; }
+- (MTLSize)requiredThreadsPerObjectThreadgroup { return _source.requiredThreadsPerObjectThreadgroup; }
+@end
+
 @implementation NAMDirect4RenderPipeline
 - (id)reflection { return _reflected; }
 // The app fills it in for the specialization.
@@ -204,8 +250,15 @@ static bool direct4IsOpen(MTL4RenderPipelineColorAttachmentDescriptor* a)
 
 namespace {
 
+static bool direct4IsMesh(id<MTLRenderPipelineState> pipeline)
+{
+    return [(id)pipeline isKindOfClass:NAMDirect4MeshPipeline.class] || [(id)pipeline isKindOfClass:NAMDirectMeshPipeline.class];
+}
+
 static id<MTLRenderPipelineState> direct4PassPipeline(id<MTLRenderPipelineState> pipeline, MTLPixelFormat depth, MTLPixelFormat stencil)
 {
+    if ([(id)pipeline isKindOfClass:NAMDirect4MeshPipeline.class])
+        return [(NAMDirect4MeshPipeline*)pipeline pipelineForDepth:depth stencil:stencil];
     if (![(id)pipeline isKindOfClass:NAMDirect4RenderPipeline.class])
         return pipeline;   // from the device's own methods, for the pass its descriptor states
     if (depth == MTLPixelFormatInvalid && stencil == MTLPixelFormatInvalid && !((NAMDirect4RenderPipeline*)pipeline)->_formatOpen)
@@ -251,14 +304,59 @@ static NAMDirect4RenderPipeline* direct4MakePipeline(id<MTLDevice> device, MTL4R
 static MTL4RenderPipelineDescriptor* direct4RenderDescriptor(MTL4PipelineDescriptor* descriptor)
 {
     if (![descriptor isKindOfClass:MTL4RenderPipelineDescriptor.class])
-        throw std::invalid_argument(descriptor ? "Metal 4 mesh and tile render pipelines are not supported"
+        throw std::invalid_argument(descriptor ? "Metal 4 tile render pipelines and specialized mesh pipelines are not supported"
                                                : "missing Metal 4 render pipeline descriptor");
     return (MTL4RenderPipelineDescriptor*)descriptor;
+}
+
+static id<MTLRenderPipelineState> direct4MeshPipeline(id<MTLDevice> device, MTL4MeshRenderPipelineDescriptor* source,
+                                                      MTL4RenderPipelineDynamicLinkingDescriptor* dynamic)
+{
+    if (dynamic)
+        throw std::invalid_argument("Metal 4 mesh pipelines with dynamic linking are not supported");
+    if (source.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled)
+        throw std::invalid_argument("Metal 4 mesh pipelines in indirect command buffers are not supported");
+    auto* metal3 = [MTLMeshRenderPipelineDescriptor new];
+    if (source.label)
+        metal3.label = source.label;
+    metal3.objectFunction = direct4Function(device, source.objectFunctionDescriptor);
+    metal3.meshFunction = direct4Function(device, source.meshFunctionDescriptor);
+    metal3.fragmentFunction = direct4Function(device, source.fragmentFunctionDescriptor);
+    metal3.objectLinkedFunctions = direct4Links(device, source.objectStaticLinkingDescriptor);
+    metal3.meshLinkedFunctions = direct4Links(device, source.meshStaticLinkingDescriptor);
+    metal3.fragmentLinkedFunctions = direct4Links(device, source.fragmentStaticLinkingDescriptor);
+    metal3.maxTotalThreadsPerObjectThreadgroup = source.maxTotalThreadsPerObjectThreadgroup;
+    metal3.maxTotalThreadsPerMeshThreadgroup = source.maxTotalThreadsPerMeshThreadgroup;
+    metal3.requiredThreadsPerObjectThreadgroup = source.requiredThreadsPerObjectThreadgroup;
+    metal3.requiredThreadsPerMeshThreadgroup = source.requiredThreadsPerMeshThreadgroup;
+    metal3.payloadMemoryLength = source.payloadMemoryLength;
+    metal3.maxTotalThreadgroupsPerMeshGrid = source.maxTotalThreadgroupsPerMeshGrid;
+    metal3.rasterSampleCount = source.rasterSampleCount ?: 1;
+    metal3.alphaToCoverageEnabled = source.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled;
+    metal3.alphaToOneEnabled = source.alphaToOneState == MTL4AlphaToOneStateEnabled;
+    metal3.rasterizationEnabled = source.rasterizationEnabled;
+    metal3.maxVertexAmplificationCount = std::max<NSUInteger>(source.maxVertexAmplificationCount, 1);
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTL4RenderPipelineColorAttachmentDescriptor* color = source.colorAttachments[i];
+        if (direct4IsOpen(color))
+            throw std::invalid_argument("Metal 4 mesh pipelines with unspecialized state are not supported");
+        direct4Color(metal3.colorAttachments[i], color.pixelFormat, color.blendingState, direct4Blend(color), color.writeMask);
+    }
+    auto* pipeline = [NAMDirect4MeshPipeline new];
+    pipeline.device = device;
+    pipeline.label = source.label;
+    pipeline->_source = source;
+    pipeline->_metal3 = metal3;
+    pipeline->_general = [pipeline pipelineForDepth:MTLPixelFormatInvalid stencil:MTLPixelFormatInvalid];
+    gDirect4Mesh.store(true, std::memory_order_relaxed);
+    return pipeline;
 }
 
 static id<MTLRenderPipelineState> direct4RenderPipeline(id<MTLDevice> device, MTL4PipelineDescriptor* descriptor,
                                                         MTL4RenderPipelineDynamicLinkingDescriptor* dynamic)
 {
+    if ([descriptor isKindOfClass:MTL4MeshRenderPipelineDescriptor.class])
+        return direct4MeshPipeline(device, [(MTL4MeshRenderPipelineDescriptor*)descriptor copy], dynamic);
     MTL4RenderPipelineDescriptor* source = [direct4RenderDescriptor(descriptor) copy];
     auto* metal3 = [MTLRenderPipelineDescriptor new];
     if (source.label)   // Metal's descriptors take no nil

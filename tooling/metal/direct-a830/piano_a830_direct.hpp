@@ -177,8 +177,13 @@ enum class LinkedAirVisibility : uint32_t {
     // Not a function: makes the entry a tile function. `air` is nine words, the Metal pixel format of each color attachment
     // (0 for none) and threadgroupSizeMatchesTileSize. Attachment i binds, as an integer texture of the same texels, at
     // slot tile_texture + i.
-    tile_inputs
+    tile_inputs,
+    // Not a function: `air` is one word, the payload bytes of the object function in front of a mesh function.
+    mesh_inputs
 };
+
+// The buffer slots of an object or mesh function's records and work buffer, and of the vertex stage that draws them.
+constexpr size_t mesh_records_slot = 29, mesh_work_slot = 30;
 
 struct LinkedAirFunction {
     std::span<const std::byte> air;
@@ -301,7 +306,7 @@ struct DispatchResources {
     std::span<const SamplerBinding> samplers{};
     std::array<size_t, 2> imageblock{};
     const ArgumentResources* arguments = nullptr;
-    std::array<size_t, 2> render_area{}; // of a tile function's pass
+    std::array<size_t, 2> render_area{}; // of a tile function's pass; an object or mesh function's layers and viewports
 };
 
 // Declared memory intent captured from the encoder at record time. A host-only
@@ -320,6 +325,9 @@ struct ComputePipelineInfo {
     uint32_t static_threadgroup_bytes;
     uint32_t max_total_threads;
     uint32_t thread_execution_width;
+    // Of an object or mesh function (piano_direct_compute_info), zero for any other.
+    uint32_t payload_bytes = 0, payload_words = 0;
+    uint32_t group_words = 0, vertices = 0, primitives = 0, corners = 0;
 };
 
 class Pipeline {

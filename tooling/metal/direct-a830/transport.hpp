@@ -238,6 +238,8 @@ struct MockOptions {
     void (*observe_layout)(void*, const MockLayoutResult&) = nullptr;
     unsigned reject_on = 0;
     uint32_t submit_pin_limit = NativeAdrenoAbiMaxPins;
+    bool sparse = true;           // A kernel with sparse objects (NativeAdrenoParamsSparse).
+    unsigned busy_binds = 0;      // BoBind answers Busy this often first.
 };
 
 std::shared_ptr<Transport> make_iokit(bool required);

@@ -20,7 +20,7 @@ def between(text, start, end):
 with tempfile.TemporaryDirectory(dir=here) as tmp:
     build = Path(tmp)
     methods = between(device, '- (BOOL)supportsFamily:', '- (MTLArchitecture*)architecture')
-    methods += '\n'.join(re.findall(r'^- \(BOOL\)(?:supports|isQuad)\w+ \{ return (?:YES|NO); \}$', device, re.M))
+    methods += '\n'.join(re.findall(r'^- \(BOOL\)(?:supports|isQuad)\w+ \{ return (?:YES|NO|directSparseSupported\(\)); \}$', device, re.M))
     (build / 'answers.inc').write_text(methods)
     (build / 'check.inc').write_text(
         between(case, '    const auto answers =', '    auto* libraryDescriptor') +

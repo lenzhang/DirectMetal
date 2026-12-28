@@ -762,7 +762,7 @@ void Memory::release_locked(uint64_t address, uint64_t length)
         free_ranges.erase(next);
 }
 
-void Memory::free_bo(std::list<BoRelease>& release_list) noexcept
+void Memory::free_bo(std::list<BoRelease>& release_list, std::atomic<uint64_t>* sparse_sequence) noexcept
 {
     auto& bo = release_list.front();
     try {
@@ -770,6 +770,8 @@ void Memory::free_bo(std::list<BoRelease>& release_list) noexcept
         if (transport->request(NativeAdrenoMethodBoFree, NativeAdrenoAbiBoFree{bo.handle}, reply) != kIOReturnSuccess)
             return; // Still the kernel's, mapped where it was: its addresses must not be used again.
         bo.sequence = reply.sequence;
+        if (sparse_sequence)
+            sparse_sequence->store(reply.sequence, std::memory_order_release);
     } catch (...) {
         return;
     }
@@ -830,7 +832,7 @@ Allocation::~Allocation()
     }
     if (handle) {
         deferred_free.front() = {handle, address ? address - (host ? host->head : 0) : 0, mapped, imported};
-        memory->free_bo(deferred_free);
+        memory->free_bo(deferred_free, sparse_sequence.get());
     }
 }
 
@@ -980,6 +982,70 @@ std::shared_ptr<Allocation> Device::allocate(uint64_t count, std::span<std::byte
             throw std::runtime_error("short PianoA830 render CPU mapping");
     }
     return bo;
+}
+
+std::shared_ptr<Allocation> Device::allocate_sparse(uint64_t count)
+{
+    if (!sparse_supported())
+        throw std::invalid_argument("this kernel has no sparse objects");
+    if (!count || count > memory->max_bo_bytes)
+        throw std::invalid_argument("invalid sparse allocation size");
+    const uint64_t mapped = (count + page - 1) & ~(page - 1);
+    const bool coherent = memory->gpu.flags & NativeAdrenoDeviceCachedCoherent;
+    auto bo = std::make_shared<Allocation>();
+    bo->memory = memory;
+    bo->deferred_free.emplace_back();
+    bo->mapped = bo->length = mapped;
+    bo->sparse = true;
+    bo->sparse_sequence = std::make_shared<std::atomic<uint64_t>>(UINT64_MAX);
+    auto& io = *memory->transport;
+    NativeAdrenoAbiBoAllocReply result{};
+    check(io.request(NativeAdrenoMethodBoAlloc, NativeAdrenoAbiBoAlloc{mapped, 12, NativeAdrenoBoAllocSparse}, result),
+          "PianoA830 sparse BoAlloc");
+    if (!result.handle)
+        throw std::runtime_error("PianoA830 returned an empty sparse BO handle");
+    bo->handle = result.handle;
+    bo->address = memory->reserve(mapped, IovaPlacement::Low);
+    NativeAdrenoAbiBoMapReply map{};
+    check(io.request(NativeAdrenoMethodBoMap,
+                     NativeAdrenoAbiBoMap{bo->handle, bo->address, 3u, coherent ? 1u : 0u, coherent ? 3u : 2u, 0}, map),
+          "PianoA830 sparse BoMap");
+    if (map.iova != bo->address)
+        throw std::runtime_error("PianoA830 changed a sparse BO IOVA");
+    return bo;
+}
+
+void Device::bind_pages(const Allocation& sparse, const Allocation* source, uint32_t first, std::span<const tex::PagePair> pages)
+{
+    if (!sparse.sparse || (source && (source->sparse || source->imported)))
+        throw std::invalid_argument("invalid memory for a sparse resource");
+    NativeAdrenoAbiBoBind request{.handle = sparse.handle, .memory = source ? source->handle : 0};
+    const auto send = [&] {
+        // Any ring using the shared address space can keep a change busy.
+        auto status = memory->transport->send(NativeAdrenoMethodBoBind, request);
+        for (unsigned attempt = 0; status == kIOReturnBusy && attempt < 1000; ++attempt) {
+            usleep(1000);
+            status = memory->transport->send(NativeAdrenoMethodBoBind, request);
+        }
+        check(status, "PianoA830 BoBind");
+        std::ranges::fill(std::span(request.ranges, request.count), NativeAdrenoAbiBindRange{});
+        request.count = 0;
+    };
+    for (const auto& pair : pages) {
+        const uint32_t from = source ? first + pair.memory_page : 0;
+        if (request.count) {
+            auto& last = request.ranges[request.count - 1];
+            if (last.page + last.pages == pair.page && (!source || last.memory_page + last.pages == from)) {
+                ++last.pages;
+                continue;
+            }
+            if (request.count == NativeAdrenoAbiMaxBindRanges)
+                send();
+        }
+        request.ranges[request.count++] = {pair.page, from, 1, 0};
+    }
+    if (request.count)
+        send();
 }
 
 std::shared_ptr<Allocation> Device::take_transient(uint64_t count, bool single_ib, bool blit, TransientReuse reuse)

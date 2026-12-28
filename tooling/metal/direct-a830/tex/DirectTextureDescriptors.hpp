@@ -150,6 +150,7 @@ struct TextureSpec {
     bool mutable_format = false;
     std::optional<LinearImport> linear_import; // Single-sample, single-level 2D IOSurface plane.
     uint32_t samples = 1; // A830 supports 2x, 4x and 8x for 2D and 2D-array textures (8x up to 64 bits per pixel).
+    bool every_level_tiled = false; // Small levels too, so that each level is whole 4 KiB pages (SparseTiles.hpp).
 };
 
 struct MipLayout {

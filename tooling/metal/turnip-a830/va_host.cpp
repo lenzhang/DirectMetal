@@ -228,24 +228,23 @@ static void test_basic_segregation_and_boundary()
 
    // Small BOs (<= 1 MiB) pack strictly at the top of the window; > 1 MiB start from the bottom.
    assert(a_small1 == 0x100000000ull - (16ull << 10));
-   assert(a_small_1m == a_small1 - (1ull << 20));
+   assert(a_small_1m == 0x100000000ull - (64ull << 10) - (1ull << 20));
    assert(a_large_1m4k == 0x20000000ull);
-   assert(a_large_64m == 0x20000000ull + (1ull << 20) + 4096);
+   assert(a_large_64m == 0x20200000ull);
 
    // Freeing the first large BO leaves a hole at the low end; a new small BO MUST NOT pin inside that low hole!
    free_iova(a_large_1m4k, (1ull << 20) + 4096);
    uint64_t a_small2 = 0;
    assert(darwin_allocate_iova(&dev, 8ull << 10, 0, TU_BO_ALLOC_NO_FLAGS, &a_small2) == VK_SUCCESS);
-   assert(a_small2 == a_small_1m - (8ull << 10));
+   assert(a_small2 == a_small1 - (8ull << 10));
 
-   // Replayable with client_iova == 0 uses best-fit high (smallest fitting hole -> the freed 1 MiB + 4 KiB low hole),
-   // distinct from non-replayable <= 1 MiB (highest-address hole via darwin_va_alloc_high).
+   // The best-fit high allocation reuses the 40 KiB left in the alignment padding.
    uint64_t a_rep0 = 0;
    assert(darwin_allocate_iova(&dev, 32ull << 10, 0, TU_BO_ALLOC_REPLAYABLE, &a_rep0) == VK_SUCCESS);
-   assert(a_rep0 == a_large_1m4k + (1ull << 20) + 4096 - (32ull << 10));
+   assert(a_rep0 == a_small2 - (32ull << 10));
 
    // Replayable explicit client_iova still works cleanly.
-   const uint64_t pinned = 0x80000000ull;
+   const uint64_t pinned = 0x80001000ull;   // preserve a page-aligned capture
    uint64_t got = 0;
    assert(darwin_allocate_iova(&dev, 64ull << 10, pinned, TU_BO_ALLOC_REPLAYABLE, &got) == VK_SUCCESS && got == pinned);
    assert(darwin_allocate_iova(&dev, 64ull << 10, pinned, TU_BO_ALLOC_REPLAYABLE, &got) ==
@@ -411,6 +410,18 @@ static void test_no_32b_rollover()
 {
    const uint64_t line = 0x100000000ull;
    const enum tu_bo_alloc_flags ib1 = TU_BO_ALLOC_NO_32B_ROLLOVER;
+
+   // A full-size hole may only satisfy the smaller alignment. Keep the original capacity.
+   for (uint64_t start : {0x20010000ull, 0x20001000ull}) {
+      reset_va();
+      struct tu_physical_device tight = {start, 2ull << 20};
+      struct tu_device client;
+      client.physical_device = &tight;
+      uint64_t address = 0;
+      assert(darwin_allocate_iova(&client, tight.va_size, 0, TU_BO_ALLOC_NO_FLAGS, &address) == VK_SUCCESS);
+      assert(address == start);
+      free_iova(address, tight.va_size);
+   }
 
    // Best fit from the bottom: the lowest place that does not cross is the line itself.
    reset_va();

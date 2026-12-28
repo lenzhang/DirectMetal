@@ -28,13 +28,16 @@ namespace {
 static int directCreateLinkedRenderPipeline(piano_render_engine*, const piano_render_pipeline_desc*,
     piano_render_pipeline**, MTLRenderPipelineDescriptor*, const native::DirectShaderArchiveAccess&);
 static void directRenderLinks(id<MTLRenderPipelineState>, MTLRenderPipelineDescriptor*);
+#include "DirectRateMap.inc"
 #include "DirectRender.inc"
 #include "DirectBlit.inc"
 #include "DirectFunctionTables.inc"
 #include "DirectArguments.inc"
+#include "DirectSparseEncoder.inc"
 #include "DirectParallelRender.inc"
 #include "DirectResidency.inc"
 #include "DirectTile.inc"
+#include "DirectMesh.inc"
 #include "DirectGLDrawable.inc"
 #include "DirectMetal4.inc"
 #include "DirectMetal4Compiler.inc"

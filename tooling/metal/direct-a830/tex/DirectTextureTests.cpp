@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "DirectTextureDescriptors.hpp"
 #include "DirectTextureIO.hpp"
+#include "SparseTiles.hpp"
 #include "../piano_a830_direct.hpp"
 #include "../pm4.hpp"
 
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iostream>
 #include <tuple>
 #include <stdexcept>
@@ -111,6 +113,7 @@ void against_fdl(TextureSpec spec, pipe_format format, TextureView view = {})
         .depth0 = spec.depth, .mip_levels = spec.mip_levels, .array_size = spec.layers,
         .tile_mode = tiled ? TILE6_3 : TILE6_LINEAR, .ubwc = ubwc,
         .is_3d = spec.type == TextureType::d3, .is_mutable = spec.mutable_format,
+        .force_disable_linear_fallback = spec.every_level_tiled,
     };
     fdl_explicit_layout explicit_layout{};
     if (spec.linear_import) {
@@ -1429,6 +1432,191 @@ void block_edges()
     }
 }
 
+// Which pages a tile is, against the bytes that Mesa's own copy writes for the tile's texels.
+void sparse_tiles()
+{
+    using Tiles = SparseTiles<int>;
+    constexpr FormatPair colors[] = {
+        {Format::r8_unorm, PIPE_FORMAT_R8_UNORM}, {Format::rg8_unorm, PIPE_FORMAT_R8G8_UNORM},
+        {Format::r16_float, PIPE_FORMAT_R16_FLOAT}, {Format::bgra8_unorm, PIPE_FORMAT_B8G8R8A8_UNORM},
+        {Format::rgba16_float, PIPE_FORMAT_R16G16B16A16_FLOAT}, {Format::rgba32_float, PIPE_FORMAT_R32G32B32A32_FLOAT},
+    };
+    for (const auto [direct, mesa] : colors)
+        for (const auto [type, depth, layers] : {std::tuple{TextureType::d2, 1u, 1u}, {TextureType::d2_array, 1u, 3u}, {TextureType::d3, 5u, 1u}})
+            for (const auto [width, height, levels] : {std::tuple{300u, 200u, 9u}, {64u, 64u, 7u}, {1024u, 512u, 11u}, {2048u, 1024u, 4u}, {16u, 16u, 5u}})
+                if (depth == 1 || width == 64) // The planes of a volume's small levels may be larger than its descriptor can say.
+                    against_fdl({.format = direct, .type = type, .mode = LayoutMode::tiled, .width = width, .height = height,
+                                 .depth = depth, .layers = layers, .mip_levels = levels, .every_level_tiled = true}, mesa);
+
+    constexpr fdl_ubwc_config banks{16, 6, FDL_MACROTILE_8_CHANNEL};
+    for (const auto [direct, mesa] : colors) {
+        const auto& info = format_info(direct);
+        for (const uint32_t tile_bytes : {16384u, 65536u, 262144u}) {
+            const auto shape = *sparse_tile_shape(info, TextureType::d2, 1, tile_bytes);
+            check(shape.width * shape.height * info.bytes == tile_bytes, "texels of a tile");
+            // Pitches with neither, one and both of the bank swizzles, and an edge within a tile.
+            for (const auto [width, height] : {std::pair{4096u, 1024u}, {2048u, 700u}, {8192 / info.bytes, 512u}, {1300u, 900u}}) {
+                const auto layout = TextureLayout::create({.format = direct, .mode = LayoutMode::tiled, .width = width, .height = height,
+                                                           .mip_levels = uint32_t(std::bit_width(std::max(width, height))),
+                                                           .every_level_tiled = true});
+                Tiles tiles(layout, tile_bytes);
+                std::vector<bool> used(layout.size_bytes() / sparse_page);
+                for (uint32_t level = 0; level < tiles.tail_level; ++level) {
+                    const auto& mip = layout.mips()[level];
+                    const uint32_t across = (mip.width + shape.width - 1) / shape.width, down = (mip.height + shape.height - 1) / shape.height;
+                    const auto all = tiles.within({0, 0, 0, across, down, 1}, level, 0);
+                    check(all && all->size() == across * down && !tiles.within({0, 0, 0, across + 1, down, 1}, level, 0) &&
+                          !tiles.within({1, 0, 0, across, down, 1}, level, 0) && !tiles.within({0, 0, 0, 1, 1, 1}, level, 1), "tiles of a level");
+                    fdl_layout l{};
+                    l.format = mesa;
+                    l.cpp = info.bytes;
+                    l.pitch0 = mip.row_pitch;
+                    l.nr_samples = 1;
+                    uint32_t page_width, page_height;
+                    fdl6_get_ubwc_macrotile_size(&l, &page_width, &page_height);
+                    const auto grid = PageGrid::of(layout, level);
+                    check(grid.block_width == page_width && grid.block_height == page_height &&
+                          grid.pitch == mip.row_pitch / (page_width * info.bytes) && uint64_t(grid.pitch) * grid.rows * sparse_page == mip.slice_bytes &&
+                          grid.bank_mask == fdl6_get_bank_mask(&l, 0, &banks) && fdl6_get_bank_shift(&banks) == 12 + 3, "Mesa's pages");
+                    // Every texel holds the number of its tile, but Mesa's copy does not know the sectors of RG8.
+                    const auto number = [&](uint32_t x, uint32_t y) { return char(1 + (y * across + x) % 251); };
+                    std::vector<char> memory(mip.slice_bytes), row(size_t(mip.width) * info.bytes);
+                    for (uint32_t ty = 0; !info.rg8() && ty < down; ++ty) {
+                        for (size_t x = 0; x < row.size(); ++x)
+                            row[x] = number(uint32_t(x / (shape.width * info.bytes)), ty);
+                        for (uint32_t y = ty * shape.height; y < std::min((ty + 1) * shape.height, mip.height); ++y)
+                            fdl6_memcpy_linear_to_tiled(0, y, mip.width, 1, memory.data(), row.data(), &l, 0, uint32_t(row.size()), &banks);
+                    }
+                    const auto start = uint32_t(mip.offset / sparse_page);
+                    for (const auto& tile : *all) {
+                        std::vector<PagePair> pages;
+                        tiles.add_pages(tile, 64, pages);
+                        ptrdiff_t own = 0, padding = 0;
+                        for (const auto [page, from] : pages) {
+                            check(from >= 64 && from < 64 + tile_bytes / sparse_page, "a tile's own memory");
+                            check(page >= start && page - start < memory.size() / sparse_page && !used[page], "a page of one tile");
+                            used[page] = true;
+                            const auto bytes = std::span(memory).subspan(size_t(page - start) * sparse_page, sparse_page);
+                            own += std::ranges::count(bytes, number(tile.x, tile.y));
+                            padding += std::ranges::count(bytes, char(0));
+                        }
+                        const auto texels = ptrdiff_t(std::min(shape.width, mip.width - tile.x * shape.width) * info.bytes) *
+                                            std::min(shape.height, mip.height - tile.y * shape.height);
+                        check(info.rg8() || (own == texels && own + padding == ptrdiff_t(pages.size() * sparse_page)), "a tile's texels lie in its pages");
+                    }
+                    for (size_t page = 0; page < memory.size() / sparse_page; ++page) // Of the rows' padding, 64 texels wide.
+                        check(used[start + page] || std::ranges::count(std::span(memory).subspan(page * sparse_page, sparse_page), char(0)) == sparse_page,
+                              "every texel is in a tile");
+                }
+                if (tiles.tail_tiles) {
+                    const auto tail = tiles.within({0, 0, 0, tiles.tail_tiles, 1, 1}, tiles.tail_level, 0);
+                    check(tail.has_value() && !tiles.within({0, 0, 0, 1, 1, 1}, tiles.tail_level + 1, 0), "one tail");
+                    std::vector<PagePair> pages;
+                    for (const auto& tile : *tail)
+                        tiles.add_pages(tile, tile.x * (tile_bytes / sparse_page), pages);
+                    for (const auto [page, from] : pages) {
+                        check(page < used.size() && !used[page], "a page of the tail");
+                        used[page] = true;
+                    }
+                }
+            }
+            // Metal 4 copyTextureMappings aliases one heap tile at even and odd
+            // coordinates. Mesa must encode identical texels into identical bytes
+            // through every mapping, without rewriting the source's memory.
+            if (info.rg8())
+                continue;
+            const auto layout = TextureLayout::create({.format = direct, .mode = LayoutMode::tiled, .width = shape.width * 4,
+                                                       .height = shape.height * 4, .every_level_tiled = true});
+            Tiles tiles(layout, tile_bytes);
+            fdl_layout l{};
+            l.format = mesa;
+            l.cpp = info.bytes;
+            l.pitch0 = layout.mips()[0].row_pitch;
+            l.nr_samples = 1;
+            std::vector<char> texels(tile_bytes);
+            for (size_t i = 0; i < texels.size(); ++i)
+                texels[i] = char((i * 2654435761u) >> 13);
+            const auto heap = std::make_shared<int>(1);
+            const std::array origin{SparseTile{0, 0, 0, 0}};
+            tiles.put(origin.front(), {heap, 0});
+            Tiles destination(layout, tile_bytes);
+            const auto content = [&](uint32_t tx, uint32_t ty) {
+                const std::array target{SparseTile{0, 0, tx, ty}};
+                check(destination.copy_mappings(tiles, origin, target), "copy a texture mapping");
+                const auto changes = destination.changes();
+                destination.acknowledge();
+                check(changes.size() == 1 && changes[0].memory == heap && changes[0].pages.size() == tile_bytes / sparse_page &&
+                      tiles.place_of(origin.front()).memory == heap, "both mappings keep the same memory");
+                std::vector<char> memory(layout.size_bytes()), result(tile_bytes);
+                fdl6_memcpy_linear_to_tiled(tx * shape.width, ty * shape.height, shape.width, shape.height, memory.data(), texels.data(), &l, 0,
+                                            shape.width * info.bytes, &banks);
+                for (const auto [page, from] : changes[0].pages)
+                    std::copy_n(memory.begin() + ptrdiff_t(page) * sparse_page, sparse_page, result.begin() + ptrdiff_t(from) * sparse_page);
+                return result;
+            };
+            const auto first = content(0, 0);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x)
+                    check(content(x, y) == first, "copied mappings preserve texels across tile parity");
+        }
+    }
+
+    // A tile's memory, and what the kernel is told.
+    const auto one = std::make_shared<int>(1), two = std::make_shared<int>(2);
+    const auto layout = TextureLayout::create({.format = Format::rgba8_unorm, .type = TextureType::d2_array, .mode = LayoutMode::tiled,
+                                               .width = 512, .height = 128, .layers = 2, .mip_levels = 9, .every_level_tiled = true});
+    Tiles tiles(layout, 16384);
+    check(tiles.tail_level == 3 && tiles.tail_tiles == 2, "a tail behind three levels");
+    tiles.put({0, 0, 0, 0}, {one, 3});
+    tiles.put({0, 1, 0, 0}, {two, 0});
+    tiles.put({3, 1, 1, 0}, {one, 4});
+    check(tiles.placed_bytes() == 3 * 16384 && tiles.place_of({0, 0, 0, 0}).tile == 3 && !tiles.place_of({0, 0, 1, 0}).memory, "places");
+    auto changes = tiles.changes();
+    check(changes.size() == 2 && changes[0].memory == one && changes[1].memory == two && changes[1].pages.size() == 4 &&
+          changes[1].pages[0].page == layout.layer_stride(0) / sparse_page && tiles.changes().size() == 2, "pending until acknowledged");
+    tiles.acknowledge();
+    check(tiles.changes().empty(), "no changes after acknowledgement");
+    check(std::ranges::is_sorted(changes[0].pages, std::ranges::less_equal{}, &PagePair::page), "ascending pages");
+    tiles.put({0, 0, 0, 0}, {});
+    tiles.put({0, 0, 0, 0}, {});
+    changes = tiles.changes();
+    check(changes.size() == 1 && !changes[0].memory && changes[0].pages.size() == 4 && tiles.placed_bytes() == 2 * 16384, "a tile without memory");
+    unsigned taken = 0;
+    tiles.take_all([&](const auto& place) { taken += place.tile; });
+    check(taken == 4 && !tiles.placed_bytes() && tiles.changes().empty(), "all tiles back");
+
+    Tiles buffer(5 * 65536, 65536);
+    check(buffer.within({4, 0, 0, 1, 1, 1}, 0, 0) && !buffer.within({4, 0, 0, 2, 1, 1}, 0, 0) && !buffer.within({UINT64_MAX, 0, 0, 2, 1, 1}, 0, 0) &&
+          !buffer.within({0, 0, 0, 1, 1, 1}, 1, 0), "tiles of a buffer");
+    std::vector<PagePair> pages;
+    buffer.add_pages({0, 0, 2, 0}, 7, pages);
+    check(pages.size() == 16 && pages[0].page == 32 && pages[15].page == 47 && pages[15].memory_page == 22, "pages of a buffer's tile");
+
+    // Overlapping copyBufferMappings must snapshot even the hole between mappings.
+    const auto row = *buffer.within({0, 0, 0, 4, 1, 1}, 0, 0);
+    buffer.put(row[0], {one, 3});
+    buffer.put(row[2], {two, 4});
+    check(buffer.copy_mappings(buffer, std::span(row).first(3), std::span(row).last(3)) &&
+          buffer.place_of(row[0]).memory == one && buffer.place_of(row[1]).tile == 3 &&
+          !buffer.place_of(row[2]).memory && buffer.place_of(row[3]).memory == two, "overlapping buffer mapping copy");
+
+    const auto shape = [](Format format, uint32_t samples = 1, TextureType type = TextureType::d2) {
+        return sparse_tile_shape(format_info(format), type, samples, 16384);
+    };
+    check(shape(Format::rgba8_unorm) == TileShape{128, 32} && shape(Format::rgba16_float) == TileShape{64, 32} &&
+          shape(Format::rgba8_unorm, 4) == TileShape{32, 32} && shape(Format::rgba32_float, 4) == TileShape{16, 16}, "tile shapes");
+    for (const auto format : {Format::depth32_stencil8, Format::depth24_stencil8, Format::gbgr422, Format::bgra10_xr, Format::pvrtc_rgba_2bpp})
+        check(!shape(format), "a format that cannot be sparse");
+    check(!shape(Format::rgba8_unorm, 1, TextureType::d1) && !sparse_tile_shape(format_info(Format::rgba8_unorm), TextureType::d2, 1, 4096),
+          "a type or tile that cannot be sparse");
+    rejects([] { Tiles(TextureLayout::create({.mode = LayoutMode::tiled, .width = 256, .height = 256}), 16384); });
+    const auto wide = TextureLayout::create({.format = Format::rgba32_float, .mode = LayoutMode::tiled, .width = 64, .height = 64, .samples = 4,
+                                             .every_level_tiled = true});
+    pages.clear();
+    Tiles(wide, 16384).add_pages({0, 0, 1, 1}, 0, pages); // Pages of 4x16 pixels, 16 in a row, with a bank swizzle.
+    check(pages.size() == 4 && pages[0].page == 16 + (4 ^ 8) && pages[3].page == 16 + (7 ^ 8), "four samples of 16 bytes");
+}
+
 void invalid()
 {
     // PVRTC keeps blocks in memory; only its companion image has a descriptor.
@@ -1500,6 +1688,7 @@ int main(int argc, char** argv)
         else if (name == "graphics-bindless") bindless(BindPoint::Graphics);
         else if (name == "transfers") transfers();
         else if (name == "block-edges") block_edges();
+        else if (name == "sparse") sparse_tiles();
         else if (name == "invalid") invalid();
         else throw std::runtime_error("unknown texture test scenario");
         std::cout << name << ": " << checks << " checks passed\n";

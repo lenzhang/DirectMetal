@@ -216,7 +216,7 @@ std::optional<TextureLayout> TextureLayout::try_create(const TextureSpec& spec, 
     const bool volume = spec.type == TextureType::d3;
     // SYSMEM A2D reads multisample sources as TILE6_3 even below the
     // single-sample linear mip threshold (see validate_surfaces).
-    const bool tile_all = info.depth_stencil() ||
+    const bool tile_all = info.depth_stencil() || (spec.every_level_tiled && spec.mode != LayoutMode::linear && !is_1d(spec.type)) ||
         (spec.samples > 1 && spec.mode != LayoutMode::linear && spec.width < threshold);
     const bool rg8 = format_info(spec.format).rg8() && spec.samples == 1 && !spec.mutable_format;
     const bool tiled = tile_all || (spec.mode != LayoutMode::linear && !is_1d(spec.type) &&

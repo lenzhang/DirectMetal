@@ -717,8 +717,11 @@ void protocolSelectorsCase(id<MTLDevice> device)
     id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sd];
     id<MTLSharedEvent> sharedEvent = [device newSharedEvent];
     id<MTLFence> fence = [device newFence];
+    id<MTLRasterizationRateMap> rateMap = [device newRasterizationRateMapWithDescriptor:
+        [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(64, 64, 1)
+                                                                                  layer:[[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:MTLSizeMake(1, 1, 1)]]];
     id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&error];
-    require(ds && sampler && sharedEvent && fence && archive && !error, "protocol-selectors: create state/sync/archive objects");
+    require(ds && sampler && sharedEvent && fence && rateMap && archive && !error, "protocol-selectors: create state/sync/archive objects");
 
     id<MTLResidencySet> resSet = nil;
     if (@available(macOS 15.0, *)) {
@@ -835,6 +838,7 @@ void protocolSelectorsCase(id<MTLDevice> device)
         {"NAMDirectSampler", sampler, @protocol(MTLSamplerState), "MTLSamplerStateSPI", {"_MTLSamplerState"}},
         {"NAMDirectSharedEvent", sharedEvent, @protocol(MTLSharedEvent), "MTLSharedEventSPI", {"_MTLSharedEvent"}},
         {"NAMDirectFence", fence, @protocol(MTLFence), "MTLFenceSPI", {"_MTLFence", "MTLIOAccelFence"}},
+        {"NAMDirectRateMap", rateMap, @protocol(MTLRasterizationRateMap), "MTLRasterizationRateMapSPI", {"_MTLRasterizationRateMap"}},
         {"NAMDirectBinaryArchive", archive, @protocol(MTLBinaryArchive), "MTLBinaryArchiveSPI", {"_MTLBinaryArchive"}},
         {"NAMDirectArgumentEncoder", argEnc, @protocol(MTLArgumentEncoder), "MTLArgumentEncoderSPI", {"_MTLIndirectArgumentEncoder", "MTLIOAccelIndirectArgumentEncoder"}},
         {"NAMDirectIndirectCommandBuffer", icbComp, @protocol(MTLIndirectCommandBuffer), "MTLIndirectCommandBufferSPI", {"_MTLAllocation", "_MTLResource", "MTLIOAccelResource", "MTLIOAccelIndirectCommandBuffer"}},
@@ -2292,12 +2296,12 @@ void deviceAnswersCase(id<MTLDevice> device)
                              "supportsUnalignedVertexFetch", "supportsBinaryArchives",
                              "supportsSIMDGroupMatrix", "supportsProgrammableSamplePositions",
                              "supportsMemorylessRenderTargets", "supportsShaderBarycentricCoordinates",
-                             "supportsTessellation", "supportsIndirectTessellation"})
+                             "supportsTessellation", "supportsIndirectTessellation", "supportsMeshShaders"})
         require(flag(name), name);
     for (const char* name : {"supportsTileShaders", "supportsRasterOrderGroups",
                              "areRasterOrderGroupsSupported", "supportsImageBlocks", "supportsYCBCRFormats12",
                              "supportsYCBCRPackedFormats12", "supportsBufferlessClientStorageTexture",
-                             "supportsLossyCompression", "supportsMeshShaders", "supportsFP32TessFactors",
+                             "supportsLossyCompression", "supportsMeshShadersInICB", "supportsFP32TessFactors",
                              "supportsCustomBorderColor",
                              "supportsForceSeamsOnCubemaps", "supportsQueryTextureLOD",
                              "supportsSamplerAddressModeClampToHalfBorder"})

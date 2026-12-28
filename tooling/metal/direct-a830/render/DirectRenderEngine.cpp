@@ -1722,6 +1722,9 @@ LrzReason inspect_lrz(const Commands& commands, const RenderPass& pass, const ti
     write_draws = 0;
     if (!native.depth)
         return LrzReason::NoDepth;
+    // Pixels without memory keep no depth, and read back as zero. LRZ would remember what was drawn there.
+    if (pass.depth->backing.storage.buffer && pass.depth->backing.storage.buffer.contents().empty())
+        return LrzReason::Layout;
     if (draws.empty())
         return LrzReason::NoDraws;
     if (native.depth->load != tiler::LoadAction::Clear || !(native.depth->clear_mask & 1))
@@ -2837,6 +2840,8 @@ public:
                 if (!view.buffer)
                     continue;
                 auto bytes = view.buffer.contents();
+                if (bytes.empty())
+                    continue; // Sparse.
                 const size_t length = view.length
                                           ? std::min(view.length, bytes.size() - view.offset)
                                           : bytes.size() - view.offset;
@@ -2901,6 +2906,38 @@ void emit_sample_positions(a830::detail::WordStream& words, const RenderPass& pa
     append_registers(words, REG_A6XX_RB_PROGRAMMABLE_MSAA_POS_0, words_of);
 }
 
+// tu6_emit_fragment_shading_rate<A8XX> (tu_pipeline.cc): fragments as large as the pass's rates say (the attachment
+// combiner replaces the pipeline's own 1 by 1), or without `on` the registers of a pipeline without shading rates.
+void emit_shading_rate(a830::detail::WordStream& words, bool on)
+{
+    const auto write = [&](fd_reg_pair reg) { append_registers(words, reg.reg, std::array{uint32_t(reg.value)}); };
+    if (!on) {
+        write(A6XX_RB_VRS_CONFIG());
+        write(SP_VRS_CONFIG(A8XX));
+        write(GRAS_VRS_CONFIG(A8XX));
+        return;
+    }
+    write(A6XX_RB_VRS_CONFIG(.unk2 = true, .attachment_fsr_enable = true));
+    write(SP_VRS_CONFIG(A8XX, .attachment_fsr_enable = true));
+    write(GRAS_VRS_CONFIG(A8XX, .combiner_op_1 = FSR_COMBINER_OP_KEEP, .combiner_op_2 = FSR_COMBINER_OP_REPLACE,
+                          .combiner_clamp_mode = FSR_COMBINER_CLAMP_16_SAMP, .attachment_fsr_enable = true));
+}
+
+// tu7_emit_subpass_shading_rate<A8XX> (tu_cmd_buffer.cc). A draw IB with rates leaves none behind.
+void emit_rate_image(a830::detail::WordStream& words, const ShadingRates& rates)
+{
+    const uint64_t address = rates.texels.buffer ? range(rates.texels).iova : 0;
+    const auto info = GRAS_QUALITY_BUFFER_INFO(A8XX, .layered = address != 0, .tile_mode = TILE6_LINEAR);
+    const auto size = GRAS_QUALITY_BUFFER_DIMENSION(A8XX, .width = rates.width, .height = rates.height);
+    const auto pitch = GRAS_QUALITY_BUFFER_PITCH(A8XX, .pitch = rates.row_pitch,
+                                                 .array_pitch = rates.row_pitch * rates.height);
+    const fd_reg_pair base[] = {GRAS_QUALITY_BUFFER_BASE(A8XX, .qword = address)};   // the builder of a 64-bit register makes two
+    append_registers(words, info.reg, std::array{uint32_t(info.value), uint32_t(size.value)});
+    append_registers(words, pitch.reg, std::array{uint32_t(pitch.value)});
+    append_registers(words, base[0].reg, std::array{uint32_t(address), uint32_t(address >> 32)});
+    append_packet(words, CP_EVENT_WRITE7, {LRZ_Q_CACHE_INVALIDATE});
+}
+
 using OcclusionSlot = PassCoverage::Slot;
 static_assert(sizeof(OcclusionSlot) == 32);
 
@@ -2950,6 +2987,12 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
     const auto stage = binning ? gfx::Program::BinningVertex : gfx::Program::RenderingVertex;
     DrawStream stream(device, out, !gmem, binning, ablate);
     emit_sample_positions(stream.words, pass);
+    const bool rated = !binning && pass.rates.texels.buffer;
+    bool coarse = rated;
+    if (rated) {
+        emit_rate_image(stream.words, pass.rates);
+        emit_shading_rate(stream.words, true);
+    }
     DrawUploads uploads(device, chunk, upload_arena, scratch);
     const auto inputs = uploads.bind_input_attachments(pass, gmem, input_attachments);
     RuntimeTrace* trace = !binning && commands.trace_options.text ? device.trace : nullptr;
@@ -2977,7 +3020,7 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
     size_t fitting_draws = 0;
     // Keep room in a recovered prefix for ending an occlusion query and
     // discharging shader writes or framebuffer feedback at the child tail.
-    constexpr size_t tail_words = 32;
+    const size_t tail_words = rated ? 64 : 32;
     auto begin_visibility = [&](int32_t slot) {
         const uint64_t iova = visibility->slot_iova(slot);
         append_registers(stream.words, REG_A6XX_RB_SAMPLE_COUNTER_CNTL,
@@ -3241,6 +3284,11 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
             pm4_scope = trace_draw_scope(chunk, commands, i, binning);
             stream.trace_pm4(programs, pm4_scope);
         }
+        // What is read or shaded for one pixel or sample is not another pixel's.
+        if (rated && coarse != !(scans[i].input_attachments || state.shader.per_sample_shading)) {
+            coarse = !coarse;
+            emit_shading_rate(stream.words, coarse);
+        }
         stream.emit_pipeline(pipeline, binning ? gfx::Pass::Binning : gfx::Pass::Rendering,
                              vertex, fragment, patch ? &*patch : nullptr);
         stream.direct_components += 2;
@@ -3344,6 +3392,10 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
                 trace->emit(line);
             }
         }
+    }
+    if (rated) {
+        emit_shading_rate(stream.words, false);
+        emit_rate_image(stream.words, {});
     }
     if (stream.words.size() > ib_limit)
         throw ChunkTooLarge{fitting_draws};
@@ -4896,6 +4948,15 @@ FbfSyncStats fbf_sync_stats() noexcept
 uint64_t RenderBuffer::size() const noexcept { return length_ ? length_ : allocation_ ? allocation_->length : 0; }
 uint64_t RenderBuffer::gpu_address() const noexcept { return allocation_ ? allocation_->address + offset_ : 0; }
 bool RenderBuffer::is_imported() const noexcept { return allocation_ && allocation_->imported; }
+std::function<bool()> RenderBuffer::sparse_reclaimed() const
+{
+    if (!allocation_ || !allocation_->sparse)
+        throw std::invalid_argument("expected sparse addresses");
+    return [memory = allocation_->memory, sequence = allocation_->sparse_sequence] {
+        const auto value = sequence->load(std::memory_order_acquire);
+        return value != UINT64_MAX && memory->reclaimed(value);
+    };
+}
 RenderBuffer RenderBuffer::suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const
 {
     if (!allocation_ || allocation_->imported || lease_ || !lease || !length ||
@@ -4935,7 +4996,7 @@ Buffer RenderBuffer::compute_binding(Engine& engine, bool read_only, bool cached
 }
 std::span<std::byte> RenderBuffer::contents() const noexcept
 {
-    return allocation_ ? std::span(allocation_->cpu + offset_, size_t(size())) : std::span<std::byte>{};
+    return allocation_ && allocation_->cpu ? std::span(allocation_->cpu + offset_, size_t(size())) : std::span<std::byte>{};
 }
 
 gfx::ProgramInfo RenderPipeline::program(gfx::Program program) const
@@ -5342,7 +5403,9 @@ DirectRenderEngine::TargetsMatch DirectRenderEngine::match_targets(const RenderE
     const auto& b = next.pass_;
     bool targets = a.width == b.width && a.height == b.height && a.layers == b.layers && a.samples == b.samples &&
         a.mode == b.mode && a.latency_sensitive == b.latency_sensitive && a.prefer_gmem == b.prefer_gmem &&
-        // One draw IB carries one set of sample positions.
+        // One draw IB carries one set of sample positions and of shading rates.
+        a.rates.texels.buffer.gpu_address() == b.rates.texels.buffer.gpu_address() &&
+        a.rates.texels.offset == b.rates.texels.offset &&
         a.sample_position_count == b.sample_position_count && a.sample_positions == b.sample_positions &&
         a.render_area.has_value() == b.render_area.has_value() &&
         (!a.render_area || (a.render_area->x == b.render_area->x && a.render_area->y == b.render_area->y &&
@@ -5563,6 +5626,14 @@ DirectRenderEngine::~DirectRenderEngine()
 }
 
 RenderBuffer DirectRenderEngine::allocate(size_t bytes) { return RenderBuffer(device_->allocate(bytes)); }
+bool DirectRenderEngine::sparse_supported() const { return device_->sparse_supported(); }
+RenderBuffer DirectRenderEngine::allocate_sparse(size_t bytes) { return RenderBuffer(device_->allocate_sparse(bytes)); }
+void DirectRenderEngine::bind_pages(const RenderBuffer& sparse, const RenderBuffer& memory, std::span<const tex::PagePair> pages)
+{
+    if (!sparse || sparse.offset_ || memory.offset_ % tex::sparse_page)
+        throw std::invalid_argument("invalid memory for a sparse resource");
+    device_->bind_pages(*sparse.allocation_, memory.allocation_.get(), uint32_t(memory.offset_ / tex::sparse_page), pages);
+}
 size_t DirectRenderEngine::max_buffer_length() const { return device_->memory->max_bo_bytes; }
 
 RenderBuffer DirectRenderEngine::import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
@@ -6543,9 +6614,20 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
         throw std::invalid_argument("invalid direct render pass");
     if (drop_unused_memoryless(commands, pass, input.draws()))
         native = native_pass(pass);
+    if (const auto& rates = pass.rates; rates.texels.buffer) {
+        if (pass.layers != 1 || pass.samples > ShadingRates::max_samples || !rates.width || !rates.height ||
+            rates.row_pitch < rates.width || rates.row_pitch % ShadingRates::pitch_alignment ||
+            uint64_t(rates.width) * ShadingRates::texel < pass.width || uint64_t(rates.height) * ShadingRates::texel < pass.height ||
+            range(rates.texels).iova % ShadingRates::pitch_alignment ||
+            range(rates.texels).bytes < uint64_t(rates.row_pitch) * rates.height)
+            throw std::invalid_argument("shading rates do not cover the render pass");
+        merge_access(commands.transfer_accesses, commands.access(rates.texels, read));
+    }
     std::optional<VisibilityPlan> visibility;
     if (!input.visibility_queries().empty()) {
         const auto dst_range = range(pass.visibility_result);
+        if (pass.visibility_result.buffer.contents().empty())
+            throw std::invalid_argument("a sparse buffer cannot be the visibilityResultBuffer");
         VisibilityPlan plan;
         plan.queries.assign(input.visibility_queries().begin(), input.visibility_queries().end());
         for (const auto& q : plan.queries)
@@ -7253,7 +7335,7 @@ void DirectRenderEngine::transfer_texture(const tex::Transfer& transfer, const R
 {
     if (!texture || !linear)
         throw std::invalid_argument("missing texture transfer storage");
-    if (transfer.backing_end() > texture.contents().size())
+    if (transfer.backing_end() > texture.size())
         throw std::out_of_range("texture transfer exceeds its allocation");
     std::vector<PendingSubmission> retired; // Released after presentation_order.
     std::lock_guard order(device_->presentation_order);
@@ -7267,7 +7349,8 @@ void DirectRenderEngine::upload_texture_locked(const tex::Transfer& transfer, co
                                                const void* linear, std::vector<PendingSubmission>& retired)
 {
     const auto* target = texture.allocation_.get();
-    const bool compressed = transfer.main.flag_bytes || transfer.stencil.flag_bytes;
+    // The CPU cannot write UBWC, nor a sparse texture, which it has no view of.
+    const bool compressed = transfer.main.flag_bytes || transfer.stencil.flag_bytes || texture.contents().empty();
     bool busy;
     {
         std::lock_guard guard(device_->queue);
@@ -7302,7 +7385,7 @@ void DirectRenderEngine::upload_texture_locked(const tex::Transfer& transfer, co
     if (!compressed && (!busy || transfer.aliased || !stageable))
         return direct(busy);
     if (!stageable)
-        throw std::invalid_argument("Direct texture upload has no 2D copy format for its UBWC plane");
+        throw std::invalid_argument("Direct texture upload has no 2D copy format for its UBWC or sparse plane");
 
     // The planes of every image in one linear staging range.
     std::vector<StagingPlane> staged;
@@ -7450,7 +7533,7 @@ void DirectRenderEngine::read_texture_locked(const tex::Transfer& transfer, cons
                                              void* linear, std::vector<PendingSubmission>& retired)
 {
     const auto* target = texture.allocation_.get();
-    const bool compressed = transfer.main.flag_bytes || transfer.stencil.flag_bytes;
+    const bool compressed = transfer.main.flag_bytes || transfer.stencil.flag_bytes || texture.contents().empty();
     count(texture_counters.readback_bytes, transfer.size);
     if (!compressed) {
         bool written;
@@ -7473,13 +7556,13 @@ void DirectRenderEngine::read_texture_locked(const tex::Transfer& transfer, cons
         transfer.copy(texture.contents().data(), linear, false);
         return;
     }
-    // The CPU cannot read UBWC: a 2D copy into staging, queued after the texture's writers. The ring
+    // The CPU cannot read UBWC, nor a sparse texture: a 2D copy into staging, queued after the texture's writers. The ring
     // runs in order, so its fence also covers earlier unrelated jobs: that wait is the GPU's order.
     const auto planes = transfer_planes(transfer);
     if (planes.size() != 1 || transfer.aspect != tex::Aspect::all)
         throw std::invalid_argument("Direct UBWC readback requires a single color plane");
     const auto& plane = *planes.front();
-    const auto* format = plane_copy_format(transfer, plane, true);
+    const auto* format = plane_copy_format(transfer, plane, plane.flag_bytes != 0);
     if (!format)
         throw std::invalid_argument("Direct texture staging exceeds the 2D surface bounds");
     auto [commands, chunk] = new_copy_commands(device_, "tex-readback");
@@ -7698,9 +7781,9 @@ DirectRenderEngine::BlitCommands DirectRenderEngine::encode_blits(std::span<cons
     // The primary IB has its own executable entry. Reserve one resource
     // pin for the shared writeback BO.
     const auto capacity = device_->memory->pin_limit - 1;
-    for (const auto& operation : operations) {
+    const auto encode = [&](const Blit& operation, const auto& self) -> void {
         if (!operation.row_bytes || !operation.rows)
-            continue;
+            return;
         const bool copy = bool(operation.source.buffer);
         const auto src = range(operation.source);
         const auto dst = range(operation.destination);
@@ -7720,13 +7803,39 @@ DirectRenderEngine::BlitCommands DirectRenderEngine::encode_blits(std::span<cons
             flush();
             const auto src_bytes = uint64_t(operation.rows - 1) * src_pitch + operation.row_bytes;
             const auto dst_bytes = uint64_t(operation.rows - 1) * dst_pitch + operation.row_bytes;
+            if (operation.source.buffer.contents().empty() || operation.destination.buffer.contents().empty()) {
+                // The CPU has no view of a sparse buffer: the GPU copies the dwords around the bytes out, and back.
+                const auto staged = [&](const BufferView& view, uint64_t bytes) {
+                    const auto head = (view.buffer.gpu_address() + view.offset) % 4;
+                    const auto whole = uint32_t((head + bytes + 3) & ~uint64_t{3});
+                    return Blit{.source = {view.buffer, view.offset - head, whole}, .destination = {allocate(whole), 0, whole}, .row_bytes = whole};
+                };
+                auto bytewise = operation;
+                std::optional<Blit> back;
+                if (operation.source.buffer.contents().empty()) {
+                    const auto out = staged(operation.source, src_bytes);
+                    self(out, self);
+                    bytewise.source = {out.destination.buffer, operation.source.offset - out.source.offset, src_bytes};
+                }
+                if (operation.destination.buffer.contents().empty()) {
+                    back = staged(operation.destination, dst_bytes);
+                    self(*back, self);
+                    bytewise.destination = {back->destination.buffer, operation.destination.offset - back->source.offset, dst_bytes};
+                }
+                self(bytewise, self);
+                if (back) {
+                    std::swap(back->source, back->destination);
+                    self(*back, self);
+                }
+                return;
+            }
             result.byte_copies.push_back({std::move(commands),
                 operation.source.buffer.contents().subspan(operation.source.offset, src_bytes),
                 operation.destination.buffer.contents().subspan(operation.destination.offset, dst_bytes),
                 operation.row_bytes, operation.rows, src_pitch, dst_pitch});
             commands = std::make_shared<detail::Commands>();
             commands->device = device_;
-            continue;
+            return;
         }
         const uint64_t src_bytes = copy ? uint64_t(operation.rows - 1) * src_pitch + operation.row_bytes : 0;
         const uint64_t dst_bytes = uint64_t(operation.rows - 1) * dst_pitch + operation.row_bytes;
@@ -7795,7 +7904,9 @@ DirectRenderEngine::BlitCommands DirectRenderEngine::encode_blits(std::span<cons
                               .width_bytes = operation.row_bytes, .height = operation.rows,
                               .src_pitch = src_pitch, .dst_pitch = dst_pitch});
         }
-    }
+    };
+    for (const auto& operation : operations)
+        encode(operation, encode);
     flush();
     result.commands = std::move(commands);
     return result;

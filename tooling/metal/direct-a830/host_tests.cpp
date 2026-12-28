@@ -523,15 +523,23 @@ void ib_boundary_test(std::span<const uint32_t> spirv)
     const uint64_t gap = (top + 64 * 1024 - 1) & ~uint64_t(64 * 1024 - 1);
     REQUIRE(gap < UINT64_C(0xfffef000));
 
-    const uint64_t filler_bytes = UINT64_C(0xfffef000) - gap;
+    // A large heap takes the next 2 MiB boundary. Fill the padding too, so the IB must use the tail.
+    constexpr uint64_t block = 2 << 20;
+    const uint64_t aligned = (gap + block - 1) & ~(block - 1);
+    const uint64_t filler_bytes = UINT64_C(0xfffef000) - aligned;
     auto filler = engine.allocate_heap(filler_bytes);
-    REQUIRE(filler.gpu_address() == gap);
+    REQUIRE(filler.gpu_address() == aligned);
+    std::optional<Heap> padding;
+    if (aligned > gap) {
+        padding.emplace(engine.allocate_heap(aligned - gap));
+        REQUIRE(padding->gpu_address() == gap);
+    }
     uint64_t filler_handle = 0;
     for (const auto& [handle, iova] : wire.iovas)
-        if (iova == gap)
+        if (iova == aligned)
             filler_handle = handle;
     REQUIRE(filler_handle && wire.sizes[filler_handle] == filler_bytes);
-    REQUIRE(gap + filler_bytes == UINT64_C(0xfffef000));
+    REQUIRE(aligned + filler_bytes == UINT64_C(0xfffef000));
 
     // The last batch adds one dispatch to the warmed slot: that parameter slice reuses a free slot of the last
     // parameter slab, so the command backing is the only reserve and the first allocation offered the gap that

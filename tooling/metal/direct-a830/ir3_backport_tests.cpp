@@ -1210,6 +1210,48 @@ void uub_imul_urem(const char* air_path, bool print)
               << " instructions preserve 0xfdffffff threshold, +2 wrap, and & 255 mask\n";
 }
 
+// A shader that asks whether a texel has memory asks the GPU (the second instruction of a lookup, .rck); no other does.
+void residency(const char* path, bool print)
+{
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    REQUIRE(input && input.tellg() > 0);
+    std::vector<uint8_t> air(static_cast<size_t>(input.tellg()));
+    input.seekg(0);
+    REQUIRE(input.read(reinterpret_cast<char*>(air.data()), air.size()));
+    struct Result {
+        Shader shader;
+        const char* error = nullptr;
+    };
+    const auto program = [&](const char* entry) {
+        Result result;
+        const auto consume = +[](void* context, const uint32_t* words, size_t count, const char* name, const piano_direct_air_abi* abi) {
+            auto& r = *static_cast<Result*>(context);
+            return piano_direct_compile_air_spirv(PIANO_GPU_CHIP_ID, 0, words, count, name, abi, &r.shader.code, &r.error);
+        };
+        const uint32_t local[] = {32, 1, 1};
+        char error[2048]{};
+        if (piano_direct_translate_air(air.data(), air.size(), entry, local, false, nullptr, 0, consume, &result, error, sizeof(error)))
+            throw std::runtime_error(result.error ? result.error : error);
+        return disassemble(result.shader.code, print);
+    };
+    const auto count = [](const std::vector<Instruction>& program, std::string_view part) {
+        return std::count_if(program.begin(), program.end(), [&](const Instruction& instr) {
+            return instr.opcode.find(part) != std::string::npos;
+        });
+    };
+    const auto asked = program("residency");
+    const auto asks = [&](std::string_view lookup) {
+        return std::count_if(asked.begin(), asked.end(), [&](const Instruction& instr) {
+            return starts(instr, lookup) && instr.opcode.find(".rck") != std::string::npos;
+        });
+    };
+    REQUIRE(count(asked, ".rck") == 7 && asks("isam") == 1 && asks("ldib") == 1 && asks("saml") == 4 && asks("gather4") == 1);
+    const auto written = program("residency_written");
+    REQUIRE(count(written, ".rck") == 1 && count(written, "stib") == 1);
+    REQUIRE(count(program("residency_unasked"), ".rck") == 0);
+    std::cout << "residency: 7 lookups ask, a written slot keeps its writes, and an answer nobody reads is not asked for\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1217,7 +1259,7 @@ try {
     if (argc != 3 && !(argc == 4 && std::string_view(argv[1]) == "unroll"))
         throw std::invalid_argument("usage: piano-direct-ir3-tests "
                                     "barrier-sync|mixed-width|signed-fold|narrow-select|native-half|"
-                                    "gather-offset|dynamic-offset|unroll-count|udiv-correction|uub-imul-urem|dump INPUT or "
+                                    "gather-offset|dynamic-offset|unroll-count|udiv-correction|uub-imul-urem|residency|dump INPUT or "
                                     "unroll HINTED NOHINT");
     const std::string_view mode = argv[1];
     // Every check reads the decoded program. Report a Meson skip without it.
@@ -1246,6 +1288,8 @@ try {
         udiv_correction(argv[2], print);
     else if (mode == "uub-imul-urem")
         uub_imul_urem(argv[2], print);
+    else if (mode == "residency")
+        residency(argv[2], print);
     else if (mode == "dump") {
         Shader shader;
         compile(argv[2], shader);

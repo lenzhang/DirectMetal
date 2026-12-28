@@ -5986,6 +5986,214 @@ void sample_positions(std::span<const uint8_t> library)
     }
 }
 
+// A pass with shading rates: the image and the rate state are written before the first draw and are gone behind the last,
+// in every rendering IB and in no binning IB; a draw that reads its attachment keeps one fragment for each pixel.
+// Resources whose pages get memory one by one, which the CPU has no view of.
+void sparse_resources(std::span<const uint8_t> library)
+{
+    const auto refused = [](const std::string& name, const auto& call) {
+        try {
+            call();
+        } catch (const std::exception&) {
+            return;
+        }
+        require(false, name + " was accepted");
+    };
+    {
+        Fixture old({.sparse = false});
+        require(!old.engine.sparse_supported(), "a kernel without sparse objects");
+        refused("a sparse object of an old kernel", [&] { old.engine.allocate_sparse(65536); });
+    }
+    Fixture f({.busy_binds = 3});
+    require(f.engine.sparse_supported(), "a kernel with sparse objects");
+    constexpr uint32_t page = tex::sparse_page, pages = 1024;
+    const auto pattern = [](size_t bytes) {
+        std::vector<std::byte> out(bytes);
+        for (size_t i = 0; i < bytes; ++i) out[i] = std::byte((i * 131 + (i >> 8)) & 0xff);
+        return out;
+    };
+    const auto memory = f.engine.allocate(pages * page);
+    auto sparse = f.engine.allocate_sparse(pages * page - 100);
+    require(sparse.size() == pages * page && sparse.contents().empty() && !sparse.is_imported(), "addresses without a CPU view");
+    const auto address = sparse.gpu_address();
+    require(f.transport->bindings(address) == std::vector<test::GraphicsMock::Binding>(pages), "no memory at first");
+
+    // Backwards, so that no two pages are one range: 300 ranges, three calls, the first of them asked for again.
+    std::vector<tex::PagePair> pairs;
+    for (uint32_t i = 0; i < 300; ++i)
+        pairs.push_back({10 + i, 299 - i});
+    for (uint32_t i = 0; i < 100; ++i)
+        pairs.push_back({500 + i, 400 + i});
+    f.engine.bind_pages(sparse, memory, pairs);
+    auto bound = f.transport->bindings(address);
+    for (uint32_t i = 0; i < pages; ++i) {
+        const auto pair = std::ranges::find(pairs, i, &tex::PagePair::page);
+        require(bound[i] == (pair == pairs.end() ? test::GraphicsMock::Binding{} :
+                             test::GraphicsMock::Binding{memory.gpu_address(), pair->memory_page}), "the page's memory");
+    }
+    refused("a page twice", [&] { f.engine.bind_pages(sparse, memory, std::array{tex::PagePair{1, 1}, tex::PagePair{1, 2}}); });
+    refused("a page beyond the resource", [&] { f.engine.bind_pages(sparse, memory, std::array{tex::PagePair{pages, 1}}); });
+    refused("a page beyond the memory", [&] { f.engine.bind_pages(sparse, memory, std::array{tex::PagePair{1, pages}}); });
+    refused("memory that is sparse", [&] { f.engine.bind_pages(sparse, sparse, std::array{tex::PagePair{1, 1}}); });
+    refused("a resource that is not", [&] { f.engine.bind_pages(memory, memory, std::array{tex::PagePair{1, 1}}); });
+
+    // Whole dwords, and bytes, which the CPU copies for other buffers.
+    const auto bytes = pattern(9 * page);
+    const auto source = f.engine.allocate(bytes.size()), back = f.engine.allocate(bytes.size());
+    std::memcpy(source.contents().data(), bytes.data(), bytes.size());
+    for (const uint32_t skew : {0u, 1u}) {
+        constexpr uint32_t row = 1501, rows = 5, source_pitch = 1700, pitch = 1611, start = 500 * page + 40;
+        std::memset(back.contents().data(), 0xee, back.size());
+        const auto fence = f.engine.blit(std::array{
+            Blit{.source = {source}, .destination = {sparse, start, 9 * page}, .row_bytes = 9 * page, .byte_granular = true},
+            Blit{.source = {source, skew}, .destination = {sparse, start + skew * 2 + 4 * page}, .row_bytes = row, .rows = rows,
+                 .source_pitch = source_pitch, .destination_pitch = pitch, .byte_granular = true},
+            Blit{.source = {sparse, start + skew * 3}, .destination = {back, 7}, .row_bytes = 8 * page + 5, .byte_granular = true}});
+        require(fence != 0, "blits of a sparse buffer");
+        auto expected = bytes;
+        for (uint32_t y = 0; y < rows; ++y)
+            std::copy_n(bytes.begin() + skew + y * source_pitch, row, expected.begin() + skew * 2 + 4 * page + y * pitch);
+        require(std::ranges::equal(std::span(expected).subspan(skew * 3, 8 * page + 5), back.contents().subspan(7, 8 * page + 5)),
+                "bytes in and out of a sparse buffer");
+        require(back.contents()[6] == std::byte{0xee} && back.contents()[7 + 8 * page + 5] == std::byte{0xee}, "bytes beside the copy");
+    }
+
+    // Without memory a page reads as zeros again, and its bytes are in the memory it had.
+    f.engine.bind_pages(sparse, {}, std::array{tex::PagePair{501, 0}});
+    require(f.transport->bindings(address)[501] == test::GraphicsMock::Binding{} && !f.transport->read_words(address + 501 * page, 1)[0],
+            "a page that lost its memory");
+    require(std::ranges::equal(memory.contents().subspan(401 * page, 1000), std::span(bytes).subspan(page - 40, 1000)), "what it held");
+
+    // Textures: the CPU's uploads and readbacks go through the 2D engine, also where a row is no multiple of 64 bytes.
+    for (const auto format : {tex::Format::r8_unorm, tex::Format::rgba8_unorm, tex::Format::rgba32_float}) {
+        const auto layout = tex::TextureLayout::create({.format = format, .mode = tex::LayoutMode::tiled, .width = 300, .height = 200,
+                                                        .mip_levels = 4, .every_level_tiled = true});
+        const auto texture = f.engine.allocate_sparse(layout.size_bytes());
+        const auto region = tex::Transfer::region(layout, 1, 0, 3, 5, 0, 101, 60, 1);
+        auto texels = pattern(region.size);
+        const auto old = texture_transfer_stats();
+        f.engine.transfer_texture(region, texture, texels.data(), true);
+        f.engine.transfer_texture(region, texture, texels.data(), false);
+        const auto linear = f.engine.allocate(region.size + 16);
+        const auto rows = tex::TextureLayout::create({.format = format, .width = 101, .height = 60,
+            .linear_import = tex::LinearImport{.row_pitch = region.row_bytes, .offset = 16, .allow_repack = true}});
+        f.engine.copy_texture(tex::Transfer::region(rows, 0, 0, 0, 0, 0, 101, 60, 1), linear, region, texture);
+        const auto now = texture_transfer_stats();
+        require(now.uploads_staged_ubwc == old.uploads_staged_ubwc + 2 && now.readbacks_gpu == old.readbacks_gpu + 1 &&
+                now.cpu_copies_unaligned == old.cpu_copies_unaligned + 1 && now.uploads_direct == old.uploads_direct, "copies on the GPU");
+    }
+
+    // Depth that a pixel without memory loses must not live on in LRZ.
+    Fixture g;
+    const auto output = iosurface(g.engine, 64, 64, present::kFourccBgra8, 4);
+    const auto program = g.engine.create_render_pipeline([&] {
+        auto d = pipeline(library, "quad_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm);
+        d.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+        return d;
+    }());
+    const auto depth = tex::TextureLayout::create({.format = tex::Format::depth32_float, .mode = tex::LayoutMode::tiled, .width = 64,
+                                                   .height = 64, .every_level_tiled = true});
+    for (const bool is_sparse : {false, true}) {
+        RenderPass pass{.width = 64, .height = 64, .mode = Mode::Gmem};
+        pass.colors[0] = color(output.buffer, output.pitch);
+        pass.depth = Attachment{.format = rop::PixelFormat::Depth32Float, .load = tiler::LoadAction::Clear, .store = tiler::StoreAction::Store,
+            .backing = {.storage = {is_sparse ? g.engine.allocate_sparse(depth.size_bytes()) : g.engine.allocate(depth.size_bytes())},
+                        .row_pitch = depth.mips()[0].row_pitch, .layer_stride = depth.layer_stride(0), .tiled = true}};
+        pass.depth->clear[0] = std::bit_cast<uint32_t>(1.f);
+        RenderEncoder encoder(pass);
+        g.bind(encoder, program);
+        encoder.state().depth_stencil = {true, rop::CompareFunction::Less};
+        encoder.draw({.vertex_count = 3, .instance_count = 1});
+        const auto before = lrz_stats();
+        g.submit(g.engine.encode(encoder));
+        const auto after = lrz_stats();
+        const auto count = [&](LrzReason reason) { return after.passes[size_t(reason)] - before.passes[size_t(reason)]; };
+        require(count(LrzReason::On) == !is_sparse && count(LrzReason::Layout) == is_sparse, "LRZ only with memory for all depth");
+    }
+
+    const auto reclaimed = sparse.sparse_reclaimed();
+    require(!reclaimed(), "a live sparse allocation keeps its tiles");
+    sparse = {};
+    f.engine.resync();
+    require(f.transport->bindings(address).empty() && reclaimed(), "the object is gone and the tiles are reusable");
+}
+
+void shading_rates(std::span<const uint8_t> library)
+{
+    Fixture f;
+    constexpr uint32_t rb = 0x88f4, sp = 0xa9ad, gras = 0x8208, info = 0x808e, size = 0x808f, base = 0x8090, pitch = 0x8092;   // a6xx.xml A8XX
+    constexpr uint32_t rb_on = 1u << 2 | 1u << 5, sp_on = 1u << 1, gras_on = 1u << 8 | 2u << 11 | 1u << 13;
+    const auto plain = f.engine.create_render_pipeline(pipeline(library, "mesh_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm));
+    const auto reads = f.engine.create_render_pipeline(pipeline(library, "mesh_vs", "fbf_accum_fs", rop::PixelFormat::BGRA8Unorm));
+    const auto rates = f.engine.allocate(64 * 1024);
+    struct Case { const char* name; Mode mode; uint32_t width, height; bool rated; };
+    for (const auto& c : {Case{"sysmem", Mode::Sysmem, 250, 100, true}, Case{"one tile", Mode::Gmem, 250, 100, true},
+                          Case{"binned", Mode::Gmem, 2048, 1536, true}, Case{"no rates", Mode::Gmem, 250, 100, false}}) {
+        const std::string name = c.name;
+        const auto output = iosurface(f.engine, c.width, c.height, present::kFourccBgra8, 4);
+        RenderPass pass{.width = c.width, .height = c.height, .mode = c.mode};
+        pass.colors[0] = Attachment{.format = rop::PixelFormat::BGRA8Unorm, .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::Store, .backing = {.storage = {output.buffer}, .row_pitch = output.pitch}};
+        const uint32_t across = (c.width + 7) / 8, down = (c.height + 7) / 8, row = (across + 63) / 64 * 64;
+        if (c.rated)
+            pass.rates = {{rates, 256}, across, down, row};
+        RenderEncoder encoder(pass);
+        for (const auto* program : {&plain, &reads, &reads, &plain}) {
+            f.bind(encoder, *program);
+            encoder.draw({.vertex_count = 3, .instance_count = 1});
+        }
+        const auto commands = f.engine.encode(encoder);
+        const auto& frame = commands.streams().front();
+        require(commands.streams().size() == 1 && frame.mode == c.mode, name + ": one stream in the pass's mode");
+        // Every write of `reg` with the number of draws in front of it.
+        const auto writes = [](std::span<const uint32_t> words, uint32_t reg) {
+            std::vector<std::pair<uint32_t, uint32_t>> values;
+            uint32_t draws = 0;
+            for (const auto& p : packets(words)) {
+                if (p.register_write && p.id <= reg && reg < p.id + p.payload.size())
+                    values.push_back({draws, p.payload[reg - p.id]});
+                draws += !p.register_write && p.id == CP_DRAW_INDX_OFFSET;
+            }
+            return values;
+        };
+        using Writes = decltype(writes(frame.rendering, rb));
+        const auto state = [&](uint32_t on) { return c.rated ? Writes{{0, on}, {1, 0}, {3, on}, {4, 0}} : Writes{}; };
+        const auto image = [&](uint32_t on) { return c.rated ? Writes{{0, on}, {4, 0}} : Writes{}; };
+        const uint64_t address = rates.gpu_address() + 256;
+        require(writes(frame.rendering, rb) == state(rb_on) && writes(frame.rendering, sp) == state(sp_on) &&
+                writes(frame.rendering, gras) == state(gras_on), name + ": rates on but for the draws that read the attachment");
+        require(writes(frame.rendering, info) == image(1) && writes(frame.rendering, size) == image(down << 16 | across) &&
+                writes(frame.rendering, pitch) == image(row / 64 | (row * down / 64) << 10) &&
+                writes(frame.rendering, base) == image(uint32_t(address)) &&
+                writes(frame.rendering, base + 1) == image(uint32_t(address >> 32)), name + ": the image of rates");
+        require(std::ranges::count_if(packets(frame.rendering), [](const auto& p) {
+            return !p.register_write && p.id == CP_EVENT_WRITE7 && (p.payload[0] & 0xff) == LRZ_Q_CACHE_INVALIDATE;
+        }) == (c.rated ? 2 : 0), name + ": the rate cache is invalidated at both changes");
+        require(c.width < 1024 || !frame.binning.empty(), name + ": known-positive: the pass is binned");
+        for (const uint32_t reg : {rb, sp, gras, info})
+            require(writes(frame.binning, reg).empty(), name + ": no rates while binning");
+        f.submit(commands);
+    }
+    const auto refused = [&](const char* what, auto&& change) {
+        const auto output = iosurface(f.engine, 256, 128, present::kFourccBgra8, 4);
+        RenderPass pass{.width = 256, .height = 128, .mode = Mode::Sysmem};
+        pass.colors[0] = Attachment{.format = rop::PixelFormat::BGRA8Unorm, .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::Store, .backing = {.storage = {output.buffer}, .row_pitch = output.pitch}};
+        pass.rates = {{rates}, 32, 16, 64};
+        change(pass);
+        RenderEncoder encoder(pass);
+        f.bind(encoder, plain);
+        encoder.draw({.vertex_count = 3, .instance_count = 1});
+        bool threw = false;
+        try { (void)f.engine.encode(encoder); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw == bool(*what), what);
+    };
+    refused("", [](RenderPass&) {});
+    refused("an image narrower than the pass", [](RenderPass& pass) { pass.rates.width = 31; });
+    refused("an image past its buffer", [](RenderPass& pass) { pass.rates.texels.offset = 64 * 1024 - 64; });
+    refused("rows off the pitch's step", [](RenderPass& pass) { pass.rates.row_pitch = 96; });
+}
+
 // Memoryless render targets (MTLStorageModeMemoryless, C11). A memoryless attachment has no
 // system-memory backing: it lives in GMEM for its pass, is cleared or left undefined at the start
 // and dropped at the end. A pass with a memoryless 4x colour (resolved into a backed target) and a
@@ -8898,6 +9106,15 @@ void patch_shaders(std::span<const uint8_t> library)
         const auto got = shaders.model->domain(hull, {.25f, .5f, .25f}, bound.domain, bound.memory);
         require(std::bit_cast<float>(got.outputs.at({VARYING_SLOT_VAR0, 0})) == 3 + 3 + 0 + 3 + 1 &&
                 std::bit_cast<float>(got.outputs.at({VARYING_SLOT_VAR0, 1})) == 1.0f, "simdgroup functions of one point");
+    }
+    // The number of control points, asked where the Metal compiler leaves the question in.
+    {
+        const auto shaders = create(patch_pipeline(library, "patch_count_vs"));
+        const auto bound = encode(shaders, {.factors = {exact(raw(std::vector<uint16_t>(64, half(1))))}}, vertices);
+        const auto hull = shaders.model->hull(0, 0, bound.hull, bound.memory);
+        const auto got = shaders.model->domain(hull, {.25f, .5f, .25f}, bound.domain, bound.memory);
+        require(std::bit_cast<float>(got.outputs.at({VARYING_SLOT_VAR0, 0})) == 3.0f &&
+                std::bit_cast<float>(got.outputs.at({VARYING_SLOT_VAR0, 1})) == 2.0f, "the number of control points");
     }
     std::cout << "patch shaders: " << runs << " patches run, no load outside a buffer\n";
 }
@@ -18460,6 +18677,7 @@ int main(int argc, char* argv[])
                 mapped_client_copies();
             }
             else if (scenario == "texture-transfer") texture_transfers(library);
+            else if (scenario == "sparse") sparse_resources(library);
             else if (scenario == "xr10-srgb") xr_srgb(library);
             else if (scenario == "extended-blend") extended_blend(library);
             else if (scenario == "min-lod-clamp") min_lod_clamp(library);
@@ -18484,6 +18702,7 @@ int main(int argc, char* argv[])
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "msaa8") msaa8(library);
             else if (scenario == "sample-positions") sample_positions(library);
+            else if (scenario == "shading-rates") shading_rates(library);
             else if (scenario == "memoryless") memoryless(library);
             else if (scenario == "memoryless-scratch") memoryless_scratch(library);
             else if (scenario == "accepted-free") accepted_free();

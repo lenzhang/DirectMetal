@@ -3,6 +3,8 @@ Origin: yzddmr6/onepluspad-2pro-macos fbae2d542824ecd0d2bc533a4a2ece05d6efcfff (
 30a2e3383ed49047d34c86ab3fd6be699324c478 (0056-turnip-darwin-va-no-32b-rollover.patch), MIT; TU_BO_ALLOC_NO_32B_ROLLOVER is upstream Mesa's name for
 the same rule. Adapted: the flag is added here (this Mesa has none), tu_cs_add_bo sets it, and the command-stream reserve (0014) keeps it.
 
+Piano also prefers SMMU block or contiguous-group alignment for automatic placements, with a page-aligned retry.
+
 turnip: small BOs at the top of the GPU window, and no command buffer across a multiple of 4 GiB
 
 --- a/src/freedreno/vulkan/tu_cs.cc
@@ -103,30 +105,41 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
  /* The range at a client-chosen address, when it is all free. */
  static bool
  darwin_va_alloc_at(struct darwin_va *va, uint64_t address, uint64_t size)
-@@ -864,6 +907,7 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+@@ -864,6 +907,20 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
        va->seeded = true;
        darwin_va_add(va, dev->physical_device->va_start, dev->physical_device->va_size);
     }
 +   const bool no_span = flags & TU_BO_ALLOC_NO_32B_ROLLOVER;
++   const auto place = [&](bool replay) {
++      const auto attempt = [&](uint64_t alignment) {
++         if (!replay && size <= (1ull << 20))
++            return darwin_va_alloc_high(va, size, alignment, no_span);
++         return darwin_va_alloc(va, size, alignment, replay, no_span);
++      };
++      uint64_t at = 0;
++      if (size >= (2ull << 20))
++         at = attempt(2ull << 20);
++      if (!at && size >= (64ull << 10))
++         at = attempt(64ull << 10);
++      return at ? at : attempt(os_page_size);
++   };
     if (flags & TU_BO_ALLOC_REPLAYABLE) {
        if (client_iova) {
           if (darwin_va_alloc_at(va, client_iova, size))
-@@ -873,10 +917,12 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
+@@ -873,10 +930,10 @@ darwin_allocate_iova(struct tu_device *dev, uint64_t size, uint64_t client_iova,
              return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
           }
        } else {
 -         *iova = darwin_va_alloc(va, size, os_page_size, true);
-+         *iova = darwin_va_alloc(va, size, os_page_size, true, no_span);
++         *iova = place(true);
        }
-+   } else if (size <= ((uint64_t)1 << 20)) {
-+      *iova = darwin_va_alloc_high(va, size, os_page_size, no_span);
     } else {
 -      *iova = darwin_va_alloc(va, size, os_page_size, false);
-+      *iova = darwin_va_alloc(va, size, os_page_size, false, no_span);
++      *iova = place(false);
     }
     /* An address range is what this device runs out of without the kernel refusing anything (the virtio GPU gives each context a
      * slice of the host GPU's address space, 2 GiB): say so, with what the range holds, so a lost device is traced to it. */
-@@ -1222,13 +1268,13 @@ darwin_cs_put(struct tu_device *dev, struct darwin_retire_state *retire, const s
+@@ -1222,13 +1279,13 @@ darwin_cs_put(struct tu_device *dev, struct darwin_retire_state *retire, const s
  
  /* 0014: the smallest kept command-stream BO of at least `size` and at most four times it (the newest of equals). */
  static bool
@@ -142,7 +155,7 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
           continue;
        if (best < 0 || e->size < retire->cs_reserve[best].size ||
            (e->size == retire->cs_reserve[best].size && e->stamp > retire->cs_reserve[best].stamp))
-@@ -1290,7 +1336,7 @@ darwin_cs_report(struct darwin_retire_state *retire, bool now_anyway = false)
+@@ -1290,7 +1347,7 @@ darwin_cs_report(struct darwin_retire_state *retire, bool now_anyway = false)
   * otherwise prefer matching CPU-view state so host-visible allocations reuse mapped BOs and GPU-only ones do not steal them (PR #116). */
  static bool
  darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_only, bool need_mapping,
@@ -151,7 +164,7 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
  {
     retire->last_alloc_ns = os_time_get_nano();
     ++retire->cache_stats.lookups;
-@@ -1302,7 +1348,7 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
+@@ -1302,7 +1359,7 @@ darwin_cache_get(struct darwin_retire_state *retire, uint64_t size, bool read_on
        const struct darwin_cached_bo *e = &retire->cache[i];
        /* The class asked for, or a BO up to a quarter larger (the smallest such, then the most recent). */
        if (e->evicting || e->discard || e->size < size || e->size - size > size / 4 || e->read_only != read_only ||
@@ -160,7 +173,7 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
           continue;
        if (best >= 0) {
           const struct darwin_cached_bo *b = &retire->cache[best];
-@@ -2221,9 +2267,11 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+@@ -2221,9 +2278,11 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
     void *cached_mapping = NULL;
     uint32_t cached_token = 0;
     bool reused = false;
@@ -173,7 +186,7 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
                     alloc_size <= ((uint64_t)4 << 20);
     const bool cs_reserve = cs && !tu_darwin_purgeable_available() && darwin_cs_enabled();
     if (cacheable) {
-@@ -2232,12 +2280,12 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+@@ -2232,12 +2291,12 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
        if (cs_reserve) {
           ++retire->cs_stats.allocs;
           /* The reserve first, then a mapped cached BO of the class, then any. */
@@ -189,7 +202,7 @@ turnip: small BOs at the top of the GPU window, and no command buffer across a m
              ++retire->cs_stats.cache_unmapped;
           } else {
              ++retire->cs_stats.fresh;
-@@ -2245,7 +2293,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
+@@ -2245,7 +2304,7 @@ darwin_bo_init(struct tu_device *dev, struct vk_object_base *base,
        } else {
           const bool need_mapping = !!(flags & TU_BO_ALLOC_INTERNAL_RESOURCE);
           const bool want_mapping = need_mapping || cs || !!(mem_property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);

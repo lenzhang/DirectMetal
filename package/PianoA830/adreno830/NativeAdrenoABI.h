@@ -53,6 +53,9 @@ enum {
     /* Optional, outside NativeAdrenoAbiVersion (no record of the versioned methods changes): a kernel without it answers
      * kIOReturnUnsupported and the client runs without performance counters. See NativeAdrenoAbiPerfCounters. */
     NativeAdrenoMethodPerfCounters = 24,
+    /* Optional in the same way: only for a kernel that answers NativeAdrenoParamsSparse. See NativeAdrenoAbiBoBind. */
+    NativeAdrenoMethodBoBind = 25,
+    NativeAdrenoAbiMaxBindRanges = 128,
     NativeAdrenoAbiPerfMaxEntries = 16,
     NativeAdrenoAbiMaxPins = 16384,    /* 128 KiB snapshot, plus at most 128 executable BOs */
     NativeAdrenoAbiMaxAccesses = 60,   /* access manifest entries in one SubmitJob */
@@ -97,10 +100,15 @@ enum {
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 /* In the same flags: a SubmitJob buffer may carry NativeAdrenoSubmitBufferLeave. */
 enum { NativeAdrenoParamsBufferLeave = 128 };
+/* In the same flags: BoAlloc makes sparse objects (NativeAdrenoBoAllocSparse) and BoBind gives them memory. */
+enum { NativeAdrenoParamsSparse = 256 };
+/* BoAlloc's contiguous tag for a sparse object: addresses without memory. Once BoMap placed it, each 4 KiB page reads as zeros and loses
+ * what the GPU writes, until BoBind gives it a page of another object. It has no CPU mapping. */
+enum { NativeAdrenoBoAllocSparse = 8 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
     uint32_t align_log2;          /* 12..24 */
-    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, or the legacy GPU-private tag (treated as ordinary) */
+    uint32_t contiguous;          /* 0 ordinary, 1 contiguous, the legacy GPU-private tag (treated as ordinary) or NativeAdrenoBoAllocSparse */
 };
 struct NativeAdrenoAbiBoAllocReply {
     uint64_t handle;              /* opaque to userspace, nonzero */
@@ -129,6 +137,27 @@ struct NativeAdrenoAbiBoMapReply {
 struct NativeAdrenoAbiBoFree {
     uint64_t handle;
 };
+/* BoBind (method 25): the ranges of a mapped sparse object get the pages of another object of this connection, or none (memory 0: zeros
+ * again). Wait for jobs using those pages first. Busy while any ring may still have work reaching the old pages, retry after
+ * retirement. All or nothing. Memory stays as long as a page of it is bound, whenever its handle is freed. */
+struct NativeAdrenoAbiBindRange {
+    uint32_t page;                /* of the sparse object; ascending, no page twice */
+    uint32_t memory_page;         /* the first page of the memory object; zero without one */
+    uint32_t pages;
+    uint32_t reserved;            /* zero */
+};
+struct NativeAdrenoAbiBoBind {
+    uint64_t handle;              /* the sparse object, mapped */
+    uint64_t memory;              /* an own object that is neither sparse nor imported; 0: none */
+    uint32_t count;               /* 1..NativeAdrenoAbiMaxBindRanges */
+    uint32_t reserved;            /* zero */
+    struct NativeAdrenoAbiBindRange ranges[NativeAdrenoAbiMaxBindRanges];
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoAbiBindRange) == 16 && sizeof(NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
+#else
+_Static_assert(sizeof(struct NativeAdrenoAbiBindRange) == 16 && sizeof(struct NativeAdrenoAbiBoBind) == 2072, "ABI bind layout");
+#endif
 enum {
     NativeAdrenoPurgeableKeepCurrent = 1,
     NativeAdrenoPurgeableNonVolatile = 2,

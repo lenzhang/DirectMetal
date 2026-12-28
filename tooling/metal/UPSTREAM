@@ -328,3 +328,18 @@ Installed-lineage plugin 0019, free wakeup by minimum frame time (2026-12-27): t
   -[CAWindowServerDisplay minimumFrameTime] (Q-encoded host ticks or nanoseconds; -maximumRefreshRate is a stub in macOS 27), on
   plugin 0018's default-on policy, kill file and unified-log lines. Contract test: test-turnip-abi-contracts.py
   test_free_wakeup_minimum_frame_time.
+Direct rasterization rate maps (2026-12-28): directFragmentSizes and the map of fragment sizes in c179/direct/DirectRateMap.inc adapt
+  bestQuality, fragmentSizes and AdrenoRateMap of https://github.com/yzddmr6/onepluspad-2pro-macos
+  89c1b8070849474b7cccdcb1537f1748e88b43a6, userland/metal/driver/States.mm (BSD-2-Clause-Patent; the notice is
+  direct-a830/air/slim-matrix/LICENSE.onepluspad-2pro-macos). Changed: maps of two layers, no image for full quality, the parameter
+  data of metal2vulkan's identity map in place of an empty one, and Direct's own objects. The registers of a pass with rates
+  (direct-a830/render/DirectRenderEngine.cpp) follow Mesa's tu6_emit_fragment_shading_rate and tu7_emit_subpass_shading_rate (MIT).
+Direct sparse resources (2026-12-28): direct-a830/tex/SparseTiles.hpp, c179/direct/DirectSparse.inc and c179/direct/DirectSparseEncoder.inc
+  adapt https://github.com/yzddmr6/onepluspad-2pro-macos b0ce91f9 and 5d6a7e1a (userland/metal/adreno/sparse.cc,
+  userland/metal/driver/Sparse.{h,mm}, driver/ResourceStateEncoder.mm, metal4/Queue4.mm; BSD-2-Clause-Patent; the notice is
+  direct-a830/air/slim-matrix/LICENSE.onepluspad-2pro-macos). Changed: Direct's own TextureLayout in place of Mesa's fdl, four-sample
+  128-bit texels, Direct's worker tasks, and moves that keep the texels of tiles whose 1 KiB halves the hardware swaps. The kernel's
+  half is recorded in package/PianoA830.
+  Residency reads in shaders (direct-a830/air/0088-translator-residency-of-the-device.patch, the residency component in
+  gfx/DirectTextureClampNir.h) follow the design of the same repository's 35187727: the device is asked by a second lookup, and only
+  where the shader reads the answer. The code is Piano's own; 0088 carries metal2vulkan's licence.

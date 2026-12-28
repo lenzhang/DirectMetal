@@ -80,8 +80,8 @@ constexpr size_t gpu_page = 4096;
 constexpr size_t slab_bytes = 64 * 1024;
 constexpr size_t slot_alignment = 256;
 constexpr size_t small_slot_max = 16 * 1024;
-// perf lane B2b: the leaf run the SMMU can merge into one TLB entry. A slab of at least this many bytes is
-// allocated with align_log2 16 and placed on a 64 KiB IOVA, which is what lets the page table hint its leaves.
+// BoMap preserves the exact client address. Match the SMMU block and leaf group sizes.
+constexpr size_t block_align = 2 * 1024 * 1024;
 constexpr size_t hint_align = 64 * 1024;
 constexpr size_t idle_budget = 16 * 1024 * 1024;
 constexpr size_t command_bytes = 2048;
@@ -468,16 +468,12 @@ private:
 
     Slabs::iterator reserve(size_t bytes, size_t slot_bytes, bool imported, bool single_ib = false)
     {
-        auto find_gap = [&] {
+        auto find_gap = [&](uint64_t alignment) {
             uint64_t next = device.va_start;
             auto position = slabs_.begin();
             for (;; ++position) {
-                // perf lane B2b: a BO of at least 64 KiB starts on a 64 KiB IOVA, so every 64 KiB block of it is
-                // an aligned leaf run the kernel can hint (one TLB entry for the block instead of 16). Aligned
-                // before the IB boundary check: a 4 GiB boundary is itself 64 KiB aligned, so the bump below
-                // keeps the alignment, while aligning after the check could push a slab across the boundary.
-                if (!imported && bytes >= hint_align)
-                    next = (next + hint_align - 1) & ~(hint_align - 1);
+                // Align before the IB check. A bump to a 4 GiB boundary preserves either alignment.
+                next = (next + alignment - 1) & ~(alignment - 1);
                 if (single_ib && (next >> 32) != ((next + bytes - 1) >> 32))
                     next = ((next >> 32) + 1) << 32;
                 if (position == slabs_.end() ||
@@ -487,10 +483,23 @@ private:
             }
         };
         const GpuRange aperture{device.va_start, device.va_size};
-        auto [next, position] = find_gap();
+        // An alignment preference must not strand the last usable hole in a tight window.
+        auto placement = [&] {
+            if (!imported) {
+                for (auto alignment : {block_align, hint_align}) {
+                    if (bytes < alignment)
+                        continue;
+                    auto gap = find_gap(alignment);
+                    if (aperture.contains(gap.first, bytes, gpu_page))
+                        return gap;
+                }
+            }
+            return find_gap(gpu_page);
+        };
+        auto [next, position] = placement();
         if (!aperture.contains(next, bytes, gpu_page) && !jobs_ && idle_bytes_) {
             trim(0);
-            std::tie(next, position) = find_gap();
+            std::tie(next, position) = placement();
         }
         if (abandoned_)
             throw std::runtime_error("PianoA830 connection was lost during VA reclamation");
@@ -550,10 +559,10 @@ private:
             slab->slots.resize(1);
         try {
             NativeAdrenoAbiBoAllocReply allocation{};
-            // perf lane B2b: a slab of at least 64 KiB asks for 64 KiB alignment, which is the kernel's signal to
-            // back it with contiguous 64 KiB chunks (a slab the system cannot give that way is on the page list).
+            const unsigned alignment = bytes >= block_align && !(slab->range.address % block_align) ? 21u :
+                                       bytes >= hint_align && !(slab->range.address % hint_align) ? 16u : 12u;
             auto status = io_->request(NativeAdrenoMethodBoAlloc,
-                                       NativeAdrenoAbiBoAlloc{bytes, bytes >= hint_align ? 16u : 12u, 0}, allocation);
+                                       NativeAdrenoAbiBoAlloc{bytes, alignment, 0}, allocation);
             check_allocation(*slab, status, allocation, "PianoA830 BoAlloc");
 
             const bool coherent = device.flags & NativeAdrenoDeviceCachedCoherent;
@@ -1980,6 +1989,9 @@ struct EngineState {
                     }
                     case PIANO_DIRECT_PUSH_ZERO:
                         break;
+                    case PIANO_DIRECT_PUSH_RENDER_AREA:
+                        value = uint32_t(resources.bound.render_area.at(field.index));
+                        break;
                     case PIANO_DIRECT_PUSH_TEXTURE_LEVELS:
                         if (const auto* texture = resources.texture(field.index))
                             value = texture->layout_->layout.mip_levels;
@@ -3302,6 +3314,18 @@ uint32_t function_word(std::span<const LinkedAirFunction> linked, const LinkedAi
     return piano_direct_function_word(input.links.data(), input.links.size(), target.links.data());
 }
 
+// A kernel's record is its three limits, an object or mesh function's the whole structure.
+static constexpr size_t kernel_info_bytes = 3 * sizeof(uint32_t);
+static std::optional<ComputePipelineInfo> compute_info_of(std::span<const std::byte> record)
+{
+    ComputePipelineInfo info{};
+    static_assert(sizeof(info) == 9 * sizeof(uint32_t));
+    if (record.size() != kernel_info_bytes && record.size() != sizeof(info))
+        return std::nullopt;
+    std::memcpy(&info, record.data(), record.size());
+    return info;
+}
+
 ComputePipelineInfo Engine::linked_air_info(std::span<const std::byte> air, std::string_view entry,
                                             std::span<const FunctionConstant> constants,
                                             std::span<const LinkedAirFunction> linked, uint32_t max_threads) const
@@ -3341,19 +3365,18 @@ ComputePipelineInfo Engine::linked_air_info(std::span<const std::byte> air, std:
         const auto archived = archive.find(key);
         if (!archived)
             throw std::runtime_error("Direct compute binary archive miss");
-        std::array<uint32_t, 3> limits{};
-        if (archived->binary().size() != sizeof(limits))
+        const auto limits = compute_info_of(archived->binary());
+        if (!limits)
             throw std::runtime_error("Direct compute binary archive artifact is unavailable");
-        std::memcpy(limits.data(), archived->binary().data(), sizeof(limits));
-        return {limits[0], limits[1], limits[2]};
+        return *limits;
     }
     std::lock_guard lock(state_->flights[key.bytes[0] % state_->flights.size()]);
-    std::array<uint32_t, 3> fields{};
-    if (auto hit = state_->lookup(key); hit && hit->binary().size() == sizeof(fields)) {
-        std::memcpy(fields.data(), hit->binary().data(), sizeof(fields));
-        if (archive.recorded)
-            *archive.recorded = {key, hit};
-        return {fields[0], fields[1], fields[2]};
+    if (auto hit = state_->lookup(key)) {
+        if (const auto known = compute_info_of(hit->binary())) {
+            if (archive.recorded)
+                *archive.recorded = {key, hit};
+            return *known;
+        }
     }
     piano_direct_compute_info info{};
     char error[2048]{};
@@ -3362,14 +3385,18 @@ ComputePipelineInfo Engine::linked_air_info(std::span<const std::byte> air, std:
                                      input.values.data(), input.values.size(), input.links.data(), input.links.size(),
                                      max_threads, caps, &info, error, sizeof(error)))
         throw std::runtime_error(error);
-    fields = {info.static_threadgroup_bytes, info.max_total_threads, info.thread_execution_width};
-    artifact::store_payload(state_->shaders, key, std::as_writable_bytes(std::span(fields)));
+    ComputePipelineInfo result{info.static_threadgroup_bytes, info.max_total_threads, info.thread_execution_width,
+                               info.payload_bytes, info.payload_words,
+                               info.group_words, info.vertices, info.primitives, info.corners};
+    const bool mesh = info.payload_bytes || info.payload_words || info.group_words;
+    artifact::store_payload(state_->shaders, key, std::as_writable_bytes(std::span(&result, 1))
+                                                      .first(mesh ? sizeof(result) : kernel_info_bytes));
     if (archive.recorded) {
         *archive.recorded = {key, state_->shaders.load(key)};
         if (!archive.recorded->shader)
             throw std::runtime_error("Direct compute binary archive artifact could not be cached");
     }
-    return {fields[0], fields[1], fields[2]};
+    return result;
 }
 
 uint32_t Engine::max_threadgroup_memory_length() const

@@ -63,10 +63,9 @@ class Packs(unittest.TestCase):
     def members(self, name, abi):
         meta = json.loads((self.dist / f'{name}.manifest.json').read_text())
         self.assertEqual((meta['name'], meta['version'], meta['arch'], meta['abi_requirements']), (name, '2.1', 'arm64e', abi))
-        archive = self.dist / f'{name}-2.1-arm64e.tar.zst'
+        archive = self.dist / f'{name}-2.1-arm64e.tar.gz'
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), meta['pack_sha256'])
-        data = subprocess.check_output(['zstd', '-dc', archive])
-        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        with tarfile.open(archive, 'r:gz') as tar:
             files = {entry.name: tar.extractfile(entry).read() for entry in tar}
         self.assertEqual(meta['files'], [dict(path=p, size=len(b), sha256=hashlib.sha256(b).hexdigest()) for p, b in sorted(files.items())])
         return files
@@ -99,8 +98,9 @@ class Packs(unittest.TestCase):
         compiler.unlink()
         self.pack('--metal', self.metal, error=compiler.name)
 
-    def test_missing_zstd(self):
-        self.pack('--metal', self.metal, env={**os.environ, 'PATH': ''}, error='zstd is required')
+    def test_works_without_external_zstd(self):
+        self.pack('--metal', self.metal, env={**os.environ, 'PATH': ''})
+        self.members('directmetal', {'a830_user_client': 6})
 
     def test_build_overrides_one_shader(self):
         built = self.root / 'shaders'
@@ -123,7 +123,7 @@ class Packs(unittest.TestCase):
         subprocess.run([sys.executable, '-B', PACK, '--dist', self.dist, '--metal', self.metal], check=True)
         version = (REPO / 'VERSION').read_text().strip()
         self.assertEqual({p.name for p in self.dist.iterdir()},
-                         {f'directmetal-{version}-arm64e.tar.zst', 'directmetal.manifest.json'})
+                         {f'directmetal-{version}-arm64e.tar.gz', 'directmetal.manifest.json'})
 
     def test_signed_files_are_never_rewritten(self):
         (self.metal / 'Contents/Info.plist').write_bytes(b'/home/' + b'packbuilder/input')

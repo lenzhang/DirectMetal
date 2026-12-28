@@ -104,6 +104,8 @@ static void directSplitPass(piano_render_encoder* encoder)
 
 static void directReplayTile(const DirectTileEntry& entry, piano_render_encoder* encoder)
 {
+    if (!entry.work)
+        return;   // no mesh draw followed the barrier (DirectMesh.inc)
     directSplitPass(encoder);
     entry.work->run();
 }

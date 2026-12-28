@@ -6,6 +6,7 @@
 #include "../piano_a830_direct.hpp"
 #include "../present/DirectScanoutPlanner.hpp"
 #include "../rop/DirectRopStatePm4.hpp"
+#include "../tex/SparseTiles.hpp"
 #include "../tiler/DirectGmemTiler.hpp"
 #include "../vfd/DirectVfdPm4.hpp"
 #include "BumpArena.hpp"
@@ -197,7 +198,9 @@ public:
     uint64_t size() const noexcept;
     uint64_t gpu_address() const noexcept;
     bool is_imported() const noexcept;
-    std::span<std::byte> contents() const noexcept;
+    // A probe that outlives the sparse allocation without retaining its GPU addresses.
+    std::function<bool()> sparse_reclaimed() const;
+    std::span<std::byte> contents() const noexcept; // Empty for a sparse allocation.
     Buffer compute_binding(Engine& engine, bool read_only = false, bool cached_import = true) const;
     RenderBuffer suballocate(uint64_t offset, uint64_t length, std::shared_ptr<const void> lease) const;
     RenderBuffer with_import_lifetime(std::shared_ptr<const void> owner) const;
@@ -282,6 +285,14 @@ inline constexpr uint32_t max_sample_positions = 8;
 // -[MTLDevice maxCustomSamplePositions] answers it.
 inline constexpr uint32_t max_custom_sample_positions = 4;
 
+// The fragment sizes of a pass with a rasterization rate map: a byte for each 8 by 8 pixels, the width's logarithm
+// times four plus the height's, as Vulkan's fragment shading rate attachment has it. A width or a height is one, two or four pixels.
+struct ShadingRates {
+    static constexpr uint32_t texel = 8, pitch_alignment = 64, max_samples = 4;
+    BufferView texels;   // no buffer: a fragment for each pixel
+    uint32_t width = 0, height = 0, row_pitch = 0;
+};
+
 struct RenderPass {
     uint32_t width = 0, height = 0, layers = 1, samples = 1;
     std::array<std::optional<Attachment>, 8> colors;
@@ -301,6 +312,7 @@ struct RenderPass {
     // the counts to match; without it the pass still renders).
     uint32_t sample_position_count = 0;
     std::array<SamplePosition, max_sample_positions> sample_positions{};
+    ShadingRates rates;
     // Metal 26 visibilityResultType Accumulate: the pass adds its Counting results to the slots' values and ORs
     // its Boolean results into them (measured on the Mac's GPU, W-136 Q6); Reset replaces them.
     bool visibility_accumulate = false;
@@ -719,6 +731,11 @@ public:
     // The aperture is reserved exclusively for this engine. CPU callers
     // synchronize access to buffers with encode/submit and the display lease.
     RenderBuffer allocate(size_t bytes);
+    // Addresses that get memory page by page. Until bind_pages gives a page some, it reads as zeros and keeps nothing. No CPU view.
+    // bind_pages: the pages, ascending, get those of `memory`, or lose what they have. The caller has waited for the jobs that use them.
+    bool sparse_supported() const;
+    RenderBuffer allocate_sparse(size_t bytes);
+    void bind_pages(const RenderBuffer& sparse, const RenderBuffer& memory, std::span<const tex::PagePair> pages);
     size_t max_buffer_length() const;
     RenderBuffer import(std::span<std::byte> pages, std::shared_ptr<const void> owner,
                         bool read_only = false, uint64_t cpu_tag = 0);

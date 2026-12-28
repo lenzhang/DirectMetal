@@ -1217,6 +1217,7 @@ lower_textures(nir_builder *b, nir_instr *instr, void *state)
    bool writes = intr->intrinsic == nir_intrinsic_image_deref_store;
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_store:
    case nir_intrinsic_image_deref_size:
    case nir_intrinsic_image_deref_samples:
@@ -1250,12 +1251,13 @@ lower_textures(nir_builder *b, nir_instr *instr, void *state)
       index = nir_iadd(b, index, nir_umin(b, nir_u2u32(b, level), nir_imm_int(b, desc->storage_levels - 1)));
    }
    nir_def *handle = nir_bindless_resource_ir3(b, 32, index, .desc_set = 0);
-   const bool load = intr->intrinsic == nir_intrinsic_image_deref_load;
+   const bool sparse = intr->intrinsic == nir_intrinsic_image_deref_sparse_load;
+   const bool load = sparse || intr->intrinsic == nir_intrinsic_image_deref_load;
    nir_rewrite_image_intrinsic(intr, handle, nir_image_intrinsic_type_bindless);
    if (load && descriptor_xr(desc) != GFX_XR_NONE) {
       b->cursor = nir_after_instr(instr);
-      nir_def *color = gfx_decode_xr(b, &intr->def, descriptor_xr(desc), false, 0);
-      nir_def_rewrite_uses_after(&intr->def, color);
+      nir_def *texel = gfx_texel(b, &intr->def, sparse);
+      gfx_rewrite_texel(b, &intr->def, sparse, gfx_decode_xr(b, texel, descriptor_xr(desc), false, 0));
    }
    return true;
 }
