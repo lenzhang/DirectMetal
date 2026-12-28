@@ -171,7 +171,7 @@ Rebuilt 2026-12-09 by `source/relink-plugin.sh` over the exact bridge archive of
 calls at effective level 2 or higher because Turnip imports these surfaces with GPU read/write permissions. Levels 0 and 1 and
 missing or invalid registry answers retain the calls. `PIANO_METAL_SURFACE_FLUSH=1|0` takes precedence over the diagnostic file
 and the registry. The verified arm64 macOS 27.2.1 and 27.3 `sys_dcache_flush` implementations are barriers in
-`libsystem_platform.dylib`. See [the CPU and GPU cache policy](../../../docs/drivers/gpu-userspace.md#iosurface-cpu-and-gpu-cache-policy).
+`libsystem_platform.dylib`. See the [surface flush tests](host/surfaceflush/test-surface-flush-host.py) and the CPU and GPU cache policy in UniXNU-piano (`docs/drivers/gpu-userspace.md`).
 
 `host/surfaceflush/test-surface-flush-host.py` applies and compiles both patch series. The fixture checks the level 1 and level 2
 boundary, fallback and override behavior, range deduplication and sorting, IOKit reference cleanup, and one registry read across

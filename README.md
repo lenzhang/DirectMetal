@@ -1,41 +1,163 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
-# DirectMetal
+<div align="center">
 
-DirectMetal is a Metal 3/4 userland driver for the Adreno 830 on native
-macOS arm64e. Version **1.0.0-rc** targets the Piano A830 user-client ABI 6.
-It requires a matching kernel driver and system integration.
+<strong>简体中文</strong> · <a href="README.en.md">English</a>
 
-`NativeAdrenoMetal6.bundle` contains the Metal plugin, the Direct runtime
-(`libpiano_a830_direct.dylib`) and an out-of-process compiler
-(`libpiano_a830_compiler.dylib`) loaded by the Metal compiler service.
-The Direct path uses Mesa's Freedreno compiler components and ships without
-a Vulkan ICD. The source tree also includes bridge recipes, probes and host
-tests. Historical bridge and system deployment recipes may require the
-original project and its Git history.
+<h1>DirectMetal</h1>
+<p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
+<p>
+  <a href="VERSION"><img alt="v1.0.0-rc" src="https://img.shields.io/badge/version-v1.0.0--rc-1769aa"></a>
+  <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
+  <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
+  <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
+  <a href="NOTICE"><img alt="GPL-2.0-or-later &amp; MIT" src="https://img.shields.io/badge/licence-GPL--2.0--or--later%20%26%20MIT-087865"></a>
+</p>
+<p>
+  <a href="#start">快速上手</a> · <a href="#design">架构</a> · <a href="#features">功能矩阵</a> · <a href="#results">实测数据</a> ·
+  <a href="#build">源码构建</a> · <a href="#gallery">图集</a> · <a href="#faq">常见问题</a> · <a href="#credits">致谢与许可</a>
+</p>
 
-## Build on an Apple silicon Mac
+<a href="docs/media/y12m-metal.jpg"><img src="docs/media/y12m-metal.jpg" width="49%" alt="Metal 三维基准测试场景"></a>
+<a href="docs/media/r5u6-07-stk-race.jpg"><img src="docs/media/r5u6-07-stk-race.jpg" width="49%" alt="SuperTuxKart 比赛画面"></a>
+<br>
+<sub>Metal 3D 演示 · SuperTuxKart（GPL-3.0） · <a href="docs/media/SOURCES.md">早期版本真机截图与来源</a></sub>
 
-Use Xcode with its Metal toolchain and macOS SDK, Python 3.11 or later,
-Homebrew, Rustup and Git. Run from the repository root in a clean checkout.
-The initial build needs network access for pinned sources, Python build
-packages and Cargo dependencies.
+</div>
+
+## 为什么使用 DirectMetal？
+
+DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 Vulkan 运行时。
+从窗口合成、浏览器绘图到 MLX 推理，这些工作负载共用同一套驱动。
+排查着色器问题可以从编译服务入手，排查画面异常则可以沿着命令缓冲区追踪 PM4 提交和最终显示输出。
+
+**v1.0.0-rc** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
+部分路径已有真机实测或主机验证结果。包含热更新在内的整版端到端验收仍待 **Batch G** 完成。
+
+- **Direct 运行时**生成 Gen8 PM4 指令包。内核只在两次提交之间切换四条硬件环形队列，GMEM 渲染时为每个分块重放状态。
+- **着色器编译**由独立进程 `MTLCompilerService` 负责。它加载 `libpiano_a830_compiler.dylib`，可用多个 CPU 核心并行编译不同管线。大型着色器改用稀疏位集，降低峰值内存占用。
+- DPU 可直接扫描输出符合条件的 **UBWC5 无损压缩表面**。升级期间，驱动会区分压缩帧和线性帧。PianoA830 可为对齐的内存建立 2 MiB SMMU 块映射，并标记 64 KiB 连续映射区间。
+- 在 **MLX 预填充**阶段，编译器为 [8×8 `simdgroup_matrix` 运算](tooling/metal/direct-a830/README.md#metal-simd-group-matrix-products)生成指令。解码时，在保留边界检查的前提下，可将两个相邻的 16 位半字读取合并为一次[双分量 `ISAM` 读取](tooling/metal/direct-a830/README.md#storage-and-tile-optimizations)。
+
+<a name="start"></a>
+
+## 快速上手 · 热更新已安装的驱动
+
+目标系统需要支持增强包的 `piano-update`、Python 3.11+，以及 `zstd` 或支持 Zstandard 的 Python 3.14+。
+将 `directmetal-1.0.0-rc-arm64e.tar.zst` 和 `directmetal.manifest.json` **放在同一目录** `./packs/`。
+清单未签名，请从可信发布渠道单独取得 `./SHA256SUMS`。
+第一行提取的是**清单文件**的摘要。预检成功后，第三行才会执行安装。
 
 ```sh
-brew install bison llvm ninja pkgconf zstd
+METAL_SHA256="$(awk '$2 ~ /(^|\/)directmetal\.manifest\.json$/ {print $1}' ./SHA256SUMS)" && test -n "$METAL_SHA256" &&
+sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256" --dry-run &&
+sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 "$METAL_SHA256"
+```
+
+更新器读取当前驱动的 `MetalPluginName`，核对 ABI、压缩包和各文件的摘要。
+校验不通过即停止安装，重命名失败时会回滚已替换的文件。
+更新**无需重启**，不会写入 EFI 系统分区（ESP）、内核或信任缓存。
+重新打开应用或重启相关服务即可加载新代码。系统进程仍要求使用受信任的二进制文件。
+详见[增强包兼容性说明](docs/directmetal-directinfer.md)。
+
+<a name="design"></a>
+
+## 架构
+
+```mermaid
+flowchart TB
+    A["WindowServer · CoreAnimation · RenderBox '_RB4'"] --> B
+    W["WebKit · Chromium · MLX"] --> B
+    B["NativeAdrenoMetal6.bundle"] -->|AIR| C["MTLCompilerService<br/>libpiano_a830_compiler.dylib<br/>AIR → NIR → Freedreno IR3"]
+    B --> D["libpiano_a830_direct.dylib"]
+    C -->|Adreno ISA| D
+    D --> P["4-Ring PM4 · Sync Fence ABI<br/>NativeAdrenoABI.h"]
+    D --> S["IOSurface · UBWC5"]
+    P --> K["PianoA830.kext"]
+    S --> G["NativeGopDisplay.kext"]
+    K --> GPU["Adreno 830"]
+    G --> DP["DPU · Display"]
+```
+
+| 层次 | 职责 |
+| --- | --- |
+| 应用与系统框架 | WindowServer 与 Core Animation 合成桌面，RenderBox 提供双平面 `'_RB4'` 表面。WebKit 和 Chromium 通过图形后端调用 Metal，MLX 提交计算内核。 |
+| [Metal 前端](tooling/metal/c179/) | `NativeAdrenoMetal6.bundle` 实现设备查询、资源管理、命令编码和管线创建，保留 `'_RB4'` 表面的 RGB 颜色。 |
+| [编译服务](tooling/metal/direct-a830/service/) | 将 AIR 转为 Mesa NIR，由 Freedreno IR3 生成 Adreno 指令，再将编译结果交还客户端。 |
+| [Direct 运行时](tooling/metal/direct-a830/) | 将绘制、计算调度和复制命令编码为 PM4，通过[同步栅栏 ABI](package/PianoA830/adreno830/NativeAdrenoABI.h) 跟踪依赖。 |
+| 内核与显示 | `PianoA830.kext` 负责地址映射、调度和完成通知，`NativeGopDisplay.kext` 通过 DPU 输出符合条件的表面。两个内核扩展均由已安装的系统提供。 |
+
+<a name="features"></a>
+
+## Metal 功能矩阵
+
+✅ 已可用 · 🟡 有条件或部分支持 · ❌ 暂不支持
+
+| 状态 | 功能 | 当前实现与限制 |
+| :---: | --- | --- |
+| ✅ | 渲染、计算与复制 | 直接提交 PM4，支持分块渲染、缓冲区和纹理复制。 |
+| ✅ | 桌面输出 | 支持线性帧与符合条件的 UBWC5 压缩帧，显示引擎可直接读取压缩帧。 |
+| ✅ | 浏览器图形 | WebKit 通过 Mac2、Chromium 的 ANGLE 通过 Mac1 启用 ES 3 / WebGL 2。图集另有 Chrome WebGPU 实测画面。 |
+| 🟡 | Metal 3 / Metal 4 | 两项家族查询均返回真。选择管线前仍需查询具体功能。 |
+| 🟡 | Apple1 · 地图 | 返回假。W-310 测试中，启用 Apple1 时，VectorKit 选择显式 imageblock 路径，**1,001/1,001** 个命令缓冲区失败。关闭后对照组为 **0/193**。 |
+| 🟡 | Apple4 / Apple5 · 背景模糊 | 两者均返回假。启用 Apple4 会使 Core Animation 选择计算着色器模糊，实测 **14.1 ms/帧**，片元着色器路径为 **4.1 ms/帧**。真机还出现过桌面花屏。 |
+| 🟡 | Tile 函数 | 仅支持隐式 imageblock，显式 `imageblockSampleLength` 和通用 tile shader 仍不可用。 |
+| 🟡 | MLX | 已有部分矩阵和量化内核的指令转换测试，吞吐量取决于模型及负载。 |
+| ❌ | 网格着色器、光线追踪、稀疏纹理与稀疏堆 | 设备查询均返回假。编译器内部的稀疏位集与 GPU 稀疏资源是两种独立机制。 |
+| ❌ | 连续可变刷新率（VRR） | 系统可切换固定刷新率模式，驱动未提供自适应同步范围。 |
+
+详见[家族查询对照实验](tooling/metal/c179/README.md)与[设备能力实现](tooling/metal/c179/direct/DirectDevice.inc)。
+主机测试能检查命令编码，最终像素仍需在真机上核对。
+
+<a name="results"></a>
+
+## 实测数据与基准测试
+
+**测试平台**为 Qualcomm SM8750 / Adreno 830、macOS 27.3 arm64e，桌面参考模式为 **3200×2136、120 Hz**。
+显示模式适用于桌面测试。MLX 分别统计预填充和解码阶段每秒处理的 token 数。
+
+| 证据状态 | 负载与条件 | 结果 |
+| --- | --- | --- |
+| 真机实测 | UBWC 桌面直出，2026-12-27，上游 `83f410ef7` | 305 帧压缩画面，解码错误 0 次 |
+| 真机实测 | 四环提交，三个应用同时绘制，仅在提交之间切换，2026-12-28，`6f8e8539f` | 42/42 张离屏图像正确，SMMU 故障 0 次。此前在提交中途切换曾导致 7 张图像出错。 |
+| 主机验证 | MLX `affine_qmm_t`，bfloat16 gs64 b4，ISAM 变体，32×32×32 分块，`df4bef3b8` | 指令分析显示每块线程间数据交换从 160 次降至 0 次，寄存器数从 24 降至 19 |
+| 编译器实测 | 单个大型 QuartzCore 模糊着色器，稀疏位集，`5c309fd77` | 峰值内存 **713 MB → 275 MB**。两种方式编译的 546 个函数生成的代码一致。 |
+| 主机验证 | 模拟数据卷上的增强包更新器 | 覆盖 ABI 和摘要校验、预检、重命名失败回滚 |
+| 已报告，待复测 | 120 Hz 下拖动窗口，帧间隔中位数 | **p50 8.33 ms**。尚未测量从输入到显示的端到端延迟。 |
+| 已报告，待复测 | 桌面模糊，10 层 | **4.62 ms** |
+| 已报告，待复测 | 地图卫星视图，避开显式 imageblock 路径 | **50.7–65.2 fps**，命令缓冲区（CB）错误 0 次 |
+| 待 Batch G 验收 | MLX `Qwen3-0.6B-4bit` · 预填充 / 解码 | **378 tok/s**（预填充目标为原来的 2.7×）/ **82–84 tok/s** |
+| 待 Batch G 验收 | MLX `Qwen2.5-3B-4bit` · 预填充 / 解码 | **84 / 22.4+ tok/s** |
+| 待签名产物核对 | 编译器动态库拆分前后体积 | 估算 **34.8 MB → 6.6 MB** |
+| 已报告，待复测 | 大型着色器编译，使用稀疏位集前后的峰值内存 | **2.4 GB → 490 MB** |
+
+表中提交号均来自 UniXNU-piano。“已报告”行在此仓库中没有配套的原始测试日志。
+Batch G 复测 MLX 时还需记录提示词长度、生成长度、批大小和温控状态。
+仅凭指令数变化无法推算 2.7× 的加速比。编译器体积仅指动态库。
+
+<a name="build"></a>
+
+## 从源码构建与打包
+
+### 1. 在 Apple 芯片 Mac 上构建
+
+安装含 macOS SDK 和 Metal 工具链的 Xcode、Python 3.11+、Git、Homebrew 和 Rustup。
+在干净的仓库根目录执行以下命令。首次构建需联网获取指定版本的源码、Python 构建包及 Cargo 依赖。
+
+```sh
+brew install bison flex llvm ninja pkgconf zstd
 rustup toolchain install nightly-2026-11-15 --component rust-src
-export PATH="$(brew --prefix llvm)/bin:$HOME/.cargo/bin:$PATH"
+export PATH="$(brew --prefix llvm)/bin:$(brew --prefix flex)/bin:$HOME/.cargo/bin:$PATH"
 bash tooling/pipeline/bundle.sh "$PWD/out/metal"
 ```
 
-To reuse local sources, set `DIRECT_A830_MESA_GIT` to a bare Mesa repository
-containing `cecc0e96d7193c72356a31abb0cc589e4fc0415e` and
-`DIRECT_A830_TRANSLATOR_GIT` to a metal2vulkan repository containing
-`624bab3918de5b978e1101517abca2b4fa426565`. Each variable is optional.
-The build uses the archived frontend in this checkout, verifies the ad hoc
-signature and runs Core Animation against a mock device. Use the resulting
-`out/metal/pure-direct/NativeAdrenoMetal6.bundle` for packaging.
+如需复用本地源码，可将 `DIRECT_A830_MESA_GIT` 指向含有
+`cecc0e96d7193c72356a31abb0cc589e4fc0415e` 的 Mesa 裸仓库，将 `DIRECT_A830_TRANSLATOR_GIT` 指向含有
+`624bab3918de5b978e1101517abca2b4fa426565` 的 metal2vulkan 仓库。两项均可单独设置。
 
-## Make the release pack
+[构建脚本](tooling/pipeline/bundle.sh)重新链接仓库内归档的前端，校验临时签名与包内路径，
+确认未带入 Vulkan ICD，并用模拟设备运行 Core Animation 测试。
+
+### 2. 打包已签名的插件
 
 ```sh
 python3 tooling/release/pack-enhancement-packs.py \
@@ -43,36 +165,105 @@ python3 tooling/release/pack-enhancement-packs.py \
 shasum -a 256 ./packs/directmetal.manifest.json
 ```
 
-The packer reads `VERSION` and writes `directmetal-1.0.0-rc-arm64e.tar.zst`
-and `directmetal.manifest.json`. It includes the signed bundle and
-[15 checked shader libraries](prebuilt/mac/README.md). The manifest records
-the ABI, architecture, archive digest and each member's size and SHA-256.
+[打包脚本](tooling/release/pack-enhancement-packs.py)读取 [VERSION](VERSION)，纳入
+[15 个已校验的着色器库](prebuilt/mac/README.md)。可使用 `--shaders DIR` 按文件名替换自行构建的着色器。
+请保留签名包的原始内容。清单记录架构、ABI、压缩包摘要和每个文件的路径、大小与 SHA-256。
+自行构建时，将最后一条命令的输出保存为 `SHA256SUMS`，并通过可信渠道传递。
 
-## Hot-install on a compatible system
-
-Place both files together in `./packs`. Obtain the **manifest** SHA-256 from
-a trusted build or release channel. The manifest is unsigned. Replace
-`<sha256>` with that digest before running the command.
+### 3. 运行主机测试
 
 ```sh
-sudo piano-update install --pack directmetal --from ./packs --manifest-sha256 <sha256>
-```
-
-Use a pack-aware `piano-update` and a build the system trusts. Append
-`--dry-run` to verify first. Reopen affected applications or restart their
-services to load the new code. See [pack compatibility](docs/directmetal-directinfer.md).
-
-## Host checks
-
-```sh
+python3 scripts/ci/check-tree.py
 python3 tooling/release/test-directmetal-directinfer-packs.py
 python3 tooling/metal/test-turnip-icd-key.py
 python3 tooling/metal/test-ws-ledger.py
 python3 tooling/metal/test-metal-host.py
 ```
 
-The pack tests use synthetic programs and the real shaders. The ledger
-tests use a C++20 compiler with sanitizers. The last command requires Xcode
-and exercises the frontend and trace harnesses.
+仓库检查覆盖许可、头文件引用和二进制输入。打包测试使用模拟可执行文件和真实着色器。
+后两项工具测试分别核对 Turnip 缓存键和 WindowServer 事件记录。
+后者需要支持 AddressSanitizer 和 UndefinedBehaviorSanitizer 的 C++20 编译器。
+最后一条命令依赖 Xcode，运行前端与跟踪测试。
 
-See [LICENSE](LICENSE) and [NOTICE](NOTICE) for project and component terms.
+## 仓库目录
+
+| 路径 | 内容 |
+| --- | --- |
+| [tooling/metal/c179/](tooling/metal/c179/) | Metal 对象、编码器、能力查询与 Core Animation 测试 |
+| [tooling/metal/direct-a830/](tooling/metal/direct-a830/) | AIR 转换、IR3 集成、PM4 生成、编译插件与计算内核测试样例 |
+| [tooling/metal/nam-ssbo-range/](tooling/metal/nam-ssbo-range/) | 归档前端与历史桥接补丁，部分旧构建流程依赖父仓库的 Git 历史 |
+| [package/PianoA830/](package/PianoA830/) · [PianoDpu/](package/PianoDpu/) · [NativeGopDisplay/](package/NativeGopDisplay/) | 共享 ABI、指令包解码器与显示头文件 |
+| [tooling/pipeline/](tooling/pipeline/) · [tooling/release/](tooling/release/) · [prebuilt/mac/](prebuilt/mac/) | 插件构建、增强包工具与着色器输入 |
+| [docs/](docs/) · [scripts/ci/](scripts/ci/) | 增强包说明、截图来源与发布检查 |
+
+<a name="gallery"></a>
+
+## 图集
+
+| 调度中心 · 采集 10.4 fps | SuperTuxKart · 采集 10.8 fps |
+| :---: | :---: |
+| [![调度中心展开与收起](docs/media/r5u6-g2-mission-control.gif)](docs/media/r5u6-g2-mission-control.gif) | [![SuperTuxKart 赛道实况](docs/media/r5u6-g4-stk-race.gif)](docs/media/r5u6-g4-stk-race.gif) |
+| **Chrome · WebGL 2 · 20,000 个三角形** | **Chrome · WebGPU · 默认设置** |
+| [![WebGL 2 测试场景](docs/media/r5u6-05-chrome-webgl.jpg)](docs/media/r5u6-05-chrome-webgl.jpg) | [![Chrome WebGPU 测试](docs/media/y12q-chrome-webgpu.jpg)](docs/media/y12q-chrome-webgpu.jpg) |
+
+<p align="center">
+  <a href="docs/media/r5u6-t1-testufo-chrome.jpg"><img src="docs/media/r5u6-t1-testufo-chrome.jpg" width="60%" alt="Chrome · TestUFO · 120 Hz"></a>
+</p>
+
+Chrome 中的 TestUFO 稳定运行 30 秒后显示 120 fps、120 Hz。
+这些画面采集于 11 月和 12 月的早期版本。GIF 标注的是录制帧率。
+详见[采集说明与 SuperTuxKart 署名](docs/media/SOURCES.md)。
+
+<a name="faq"></a>
+
+## 常见问题
+
+<details>
+<summary>可以直接安装在普通 Mac 或其他 Adreno 设备上吗？</summary>
+
+插件依赖 UniXNU-piano 提供的 A830 用户客户端、显示集成与系统信任策略。
+增强包只能更新已安装的系统，无法安装内核驱动或引导 macOS。
+
+</details>
+
+<details>
+<summary>插件不带 Vulkan ICD，为什么仓库中还有 Turnip？</summary>
+
+Direct 复用 Mesa 的编译器和内存布局代码，自行生成 PM4。仓库也保留了桥接补丁与测试。
+早期赛车截图中的游戏通过 Metal 运行 Vulkan，这描述的是游戏调用图形接口的路径。
+
+</details>
+
+<details>
+<summary>更新失败或应用仍在使用旧驱动时，该检查什么？</summary>
+
+先核对清单摘要、正在运行的 ABI 和系统信任状态。已经启动的进程可能仍映射着旧代码。
+同一用户空间重启后仍保留增强包。完整系统更新会替换用户空间，届时可重新安装兼容的增强包。
+
+</details>
+
+<details>
+<summary>增强包里有 MLX 模型或 DirectInfer 吗？</summary>
+
+MLX 使用 Metal 计算路径。模型权重不随驱动分发，面向 CPU 与 Hexagon 的 DirectInfer 也单独打包。
+
+</details>
+
+<a name="credits"></a>
+
+## 净室实现与再分发
+
+驱动独立实现所需接口。仓库包含开源组件、接口声明、文本链接桩以及项目自行构建的着色器，
+**不分发 Apple 实现代码或厂商固件**。SDK 与 Metal 工具链由构建者自行提供。
+再分发时，请按各组件的许可条款保留许可证和版权声明，并按要求提供相应源码。
+
+## 开源致谢与许可
+
+- **UniXNU** 与 **UniXNU-piano** 提供底层平台、内核集成与真机验证。
+- **yzddmr6 / onepluspad-2pro-macos** 为编译服务接口和能力配置提供了上游实现，详见[编译服务来源](tooling/metal/direct-a830/service/UPSTREAM)。
+- **sqlsec / Snapdragon-Hackintosh** 与 **xiaomipad-8pro-mainline** 推进了骁龙平台适配和 Linux 主线移植。
+- **Mesa Freedreno / Turnip** 提供 IR3、寄存器定义和内存布局代码。**Apple `mlx`** 提供验证计算路径的机器学习负载。
+- 感谢 **NativeMetal**、**AdrenoMetal**、**metal2vulkan** 项目，以及参与开发、测试和文档工作的所有上游维护者与社区贡献者。
+
+项目采用 [GPL-2.0-or-later](LICENSE)。各组件保留 [MIT](LICENSES/MIT.txt)、BSD 等原有许可。
+详见 [NOTICE](NOTICE)、[组件许可证](LICENSES/)及[上游版本记录](tooling/metal/UPSTREAM)。

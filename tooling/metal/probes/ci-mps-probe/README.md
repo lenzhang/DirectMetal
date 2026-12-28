@@ -71,7 +71,7 @@ image flag is 1.
 
 IOGPU discovers the accelerator's `MetalPluginName` and initializes the NAM
 bundle's principal class. See [NativeAdrenoMetalPlugin.mm:2](../../c179/adapter/NativeAdrenoMetalPlugin.mm#L2)
-and [stage.py:1323](../../../userland/stage.py#L1323). The installed Pure bundle
+and the staging code in UniXNU-piano (`tooling/userland/stage.py`). The installed Pure bundle
 calls `native_bridge_metal_open_direct` from
 [plugin-installed.patch:250](../../c179/direct/plugin-installed.patch#L250).
 Discovery is available to normal and root clients that can see/open the

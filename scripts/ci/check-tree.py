@@ -15,6 +15,12 @@ SPDX = re.compile(rb'SPDX-License-Identifier:\s*([A-Za-z0-9.-]+)')
 INCLUDE = re.compile(rb'^\s*#\s*(?:include|import)\s*["<]((?:\.\.?/|package/|scanout/)[^">]+)[">]', re.M)
 UUID = re.compile(rb'(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b')
 EMAIL = re.compile(rb'[\w+.-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+')
+# The short email-like byte sequences in these two GIFs occur inside LZW
+# image data. Any change to either file restores the full byte scan.
+REVIEWED_GIFS = {
+    '6a562732e18b81c734590b08bc60819b42815b71c2bf5e2a7d07f0c9b83097aa',  # r5u6-g2-mission-control.gif
+    '90cf4ff4b4824d8891f606859be92b8354ddcb93793c0b67588378f3d5dd21b3',  # r5u6-g4-stk-race.gif
+}
 SCANOUT_ROOT = Path('tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830')
 
 
@@ -57,7 +63,9 @@ def main():
             licences[kind] += 1
             if kind == 'missing':
                 errors.append(f'check licence coverage: {path}')
-        if EMAIL.search(data) or UUID.search(data):
+        media = path.parent == Path('docs/media') and path.suffix in ('.jpg', '.gif')
+        reviewed = media and hashlib.sha256(data).hexdigest() in REVIEWED_GIFS
+        if (EMAIL.search(data) and not reviewed) or UUID.search(data):
             errors.append(f'contact or identifier in {path}')
         if path in pins:
             if not data.startswith(b'MTLB') or hashlib.sha256(data).hexdigest() != pins[path]:
@@ -65,7 +73,8 @@ def main():
         elif b'\0' in data:
             sums = path.with_name('SHA256SUMS')
             record = f'{hashlib.sha256(data).hexdigest()}  {path.name}'
-            if (path.suffix != '.air' or sums not in files or
+            # The same checksum rule covers the scrubbed captures and AIR fixtures.
+            if ((path.suffix != '.air' and not media) or sums not in files or
                     record not in (ROOT / sums).read_text().splitlines()):
                 errors.append(f'unverified binary: {path}')
         if path.name in ('c178.json', 'c179.json', 'bridge-manifest.json'):
