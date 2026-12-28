@@ -1,0 +1,8 @@
+tooling/metal/c179/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/adapter-nam-census-gap-bridges.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/bridge-base-limits.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-device-answers-abi.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/wave1-raster-order-capability.patch ^device\.private$  # Rust method on the Metal adapter quoted by a pinned patch, not a network hostname
+tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/AdrenoMetal/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
+tooling/metal/nam-ssbo-range/source/work/adapter/bridge/NativeMetalObjects.rs.orig ^device\.private$  # the same method in the backup the manifest digest covers

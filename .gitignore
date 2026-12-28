@@ -1,0 +1,8 @@
+out/
+build/
+!tooling/build/
+!tooling/metal/nam-ssbo-range/source/build/
+.cache/
+__pycache__/
+*.o
+*.tar.zst

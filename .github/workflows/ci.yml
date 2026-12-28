@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: DirectMetal
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check licences, headers and shader inputs
+        run: python3 scripts/ci/check-tree.py
+      - name: Scan tracked files for private data
+        run: python3 scripts/ci/privacy-scan.py
+      - name: Test release packs and host tools
+        env:
+          CXX: clang++
+        run: |
+          command -v zstd || sudo apt-get install -y zstd
+          python3 tooling/release/test-directmetal-directinfer-packs.py
+          python3 tooling/metal/test-turnip-icd-key.py
+          python3 tooling/metal/test-ws-ledger.py

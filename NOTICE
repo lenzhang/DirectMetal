@@ -1,0 +1,30 @@
+DirectMetal 1.0.0-rc
+
+The project licence is GPL-2.0-or-later. File headers, local licence texts
+and upstream notices retain their own terms. The source snapshot is from
+UniXNU-piano main at 530bdda89. See tooling/metal/UPSTREAM for revisions,
+patch provenance and the historical build recipes.
+
+* Mesa Freedreno, Turnip and IR3 supply compiler, register, layout and driver
+  code under MIT. The repository carries patches and adaptations. The
+  build retrieves the Mesa source separately.
+* NativeMetal and AdrenoMetal frontend and adapter sources, scanout code,
+  the Adreno user-client interface and the precompiled shader set include
+  MIT-licensed code. The GopFramebuffer wire and conversion headers use
+  BSD-2-Clause-Patent. See the frontend and adapter LICENSE files and LICENSES/MIT.txt.
+* The historical plugin, abort reporter and parts of the platform integration
+  use BSD-2-Clause-Patent. The current Turnip plugin has a separate LICENSE.
+  See tooling/metal/direct-a830/service/UPSTREAM and LICENSE.DirectTargetPlugin
+  in that directory for the compiler service, and NOTICE.op-metal-1228.md
+  for additional Direct components. GraphiteDualSource.metal is BSD-3-Clause.
+* The metal2vulkan translator and bridge contributions carry
+  GPL-2.0-or-later OR LGPL-3.0-or-later. See the bridge manifests and
+  tooling/metal/nam-ssbo-range/NOTICE for additional MIT adaptations.
+  The upstream translator checkout is a build input.
+* The headers and packet decoder under package/PianoA830, package/PianoDpu
+  and package/NativeGopDisplay retain their MIT, BSD-2-Clause-Patent or
+  GPL-2.0-or-later terms as identified in each file and local UPSTREAM.
+  The IOGPU text link stub in the archived frontend is BSD-2-Clause-Patent.
+
+The preserved component licences and copyright notices apply in addition
+to this summary. Patch contact fields have been removed for distribution.
