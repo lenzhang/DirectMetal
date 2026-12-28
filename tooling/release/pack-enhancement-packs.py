@@ -46,10 +46,12 @@ def metal_bundle(abi):
     return f'NativeAdrenoMetal{abi if abi > 5 else ""}.bundle'
 
 
-def pack_filename(name, version):
+def pack_filename(name, version, archive_format='tar.gz'):
     if name not in PACK_ABI or not isinstance(version, str) or not NAME.fullmatch(version) or not version.strip('.'):
         raise Bad('bad pack name or version')
-    return f'{name}-{version}-arm64e.tar.gz'
+    if archive_format not in ('tar.gz', 'tar.zst'):
+        raise Bad('bad pack archive format')
+    return f'{name}-{version}-arm64e.{archive_format}'
 
 
 def check_pack(manifest, name, running=None):
@@ -58,7 +60,7 @@ def check_pack(manifest, name, running=None):
         raise Bad(f'expected a {name} manifest')
     if manifest.get('arch') != 'arm64e':
         raise Bad(f'{name}: architecture mismatch, expected arm64e')
-    filename = pack_filename(name, manifest.get('version'))
+    filename = pack_filename(name, manifest.get('version'), manifest.get('archive_format', 'tar.gz'))
     key = PACK_ABI[name]
     requirements = manifest.get('abi_requirements')
     abi = requirements.get(key) if isinstance(requirements, dict) else None
@@ -159,7 +161,8 @@ def build(dist, name, version, abi, files):
             items.append((relative, clean, 0o755 if executable else 0o644))
             rows.append(dict(path=relative, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
         write_archive(items, work / archive)
-        meta = dict(name=name, version=version, arch='arm64e', abi_requirements={PACK_ABI[name]: abi},
+        meta = dict(name=name, version=version, arch='arm64e', archive_format='tar.gz',
+                    abi_requirements={PACK_ABI[name]: abi},
                     files=rows, pack_sha256=file_sha(work / archive))
         check_pack(meta, name)
         body = (json.dumps(meta, indent=2, sort_keys=True) + '\n').encode()
