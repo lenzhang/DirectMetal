@@ -16,6 +16,7 @@ struct Model {
     std::vector<uint32_t> meshes;  // the threadgroups of each mesh dispatch
     std::array<uint32_t, 3> grid{2, 1, 1};   // what every object threadgroup asks for
     std::vector<uint32_t> numbers;           // of the draws, in the order of their scans
+    std::map<uint32_t, uint32_t> objectCursors; // written object slots per draw across multi-region splits
 } model;
 
 Words words(const detail::MockDispatch& dispatch, unsigned slot)
@@ -31,11 +32,12 @@ void complete(const detail::MockDispatch& dispatch)
     const auto groups = [](const auto& size) { return size[0] * size[1] * size[2]; };
     if (!dispatch.arguments[30].bytes.empty()) {
         auto work = words(dispatch, 30), records = words(dispatch, 29);
-        if (dispatch.local[0] == 4) {   // quads_object
+        if (!work[1]) {   // object stage (work[1] == meshGroups is 0 until the scan runs)
             model.order += 'o';
             auto slots = work[17] ? records.subspan(work[17] - 1) : work.subspan(22);
+            auto& cursor = model.objectCursors[work[14]];
             for (uint32_t i = 0; i < groups(dispatch.groups); ++i)
-                std::ranges::copy(model.grid, slots.begin() + i * work[10]);
+                std::ranges::copy(model.grid, slots.begin() + (cursor++) * work[10]);
         } else {
             model.order += 'm';
             model.meshes.push_back(groups(dispatch.groups));
@@ -199,6 +201,7 @@ static void dm251(id<MTLDevice> device, char**)
         model.order.clear();
         model.meshes.clear();
         model.numbers.clear();
+        model.objectCursors.clear();
         const auto before = readStats();
         record(true);
         observe(complete);
@@ -397,15 +400,186 @@ static void dm251(id<MTLDevice> device, char**)
     expect(found, {65535 * 14 * kGroupVertices}, "osm", 1, "a draw of many rows of threadgroups");
     model.grid = {2, 1, 1};
 
+    // Partial object threadgroups in drawMeshThreads: (1D 2-region split and 2D 4-region split = 6 object dispatches, 2 scans, 2 mesh dispatches).
+    found = draws(^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:quads];
+        [encoder drawMeshThreads:MTLSizeMake(5, 1, 1) threadsPerObjectThreadgroup:four threadsPerMeshThreadgroup:two];
+        [encoder drawMeshThreads:MTLSizeMake(3, 3, 1) threadsPerObjectThreadgroup:MTLSizeMake(2, 2, 1) threadsPerMeshThreadgroup:two];
+    });
+    done("dm251 partial object threadgroups in drawMeshThreads:");
+    expect(found, {4 * kGroupVertices, 8 * kGroupVertices}, std::string(6, 'o') + "ssmm", 1,
+           "partial object threadgroups split into exact edge regions");
+
+    // Dynamic libraries + Object/Mesh/Fragment visible function tables in Metal 3 and Metal 4.
+    require(((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName("supportsMeshRenderDynamicLibraries")) &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(device, sel_registerName("supportsFunctionPointersFromMesh")),
+            "dm251 supportsMeshRenderDynamicLibraries and supportsFunctionPointersFromMesh");
+    {
+        auto* dynOpts = [MTLCompileOptions new];
+        dynOpts.libraryType = MTLLibraryTypeDynamic;
+        dynOpts.installName = @"@rpath/libdm251_mesh_helper.metallib";
+        NSString* const kDynSrc = @R"msl(
+            #include <metal_stdlib>
+            using namespace metal;
+            float4 dm251_shift(float4 base, float bias) { return base + float4(bias, -bias, 0.0f, 0.0f); }
+        )msl";
+        auto dynLibSrc = [device newLibraryWithSource:kDynSrc options:dynOpts error:&error];
+        require(dynLibSrc != nil, error.localizedDescription.UTF8String ?: "dm251 compile dynamic library source");
+        auto dynLib = [device newDynamicLibrary:dynLibSrc error:&error];
+        require(dynLib != nil, error.localizedDescription.UTF8String ?: "dm251 create MTLDynamicLibrary");
+
+        auto* callOpts = [MTLCompileOptions new];
+        callOpts.libraries = @[dynLib];
+        NSString* const kLinkedSrc = @R"msl(
+            #include <metal_stdlib>
+            using namespace metal;
+            extern float4 dm251_shift(float4 base, float bias);
+            [[visible]] float dm251_obj_bias(uint lane) { return float(lane) * 0.25f; }
+            [[visible]] float4 dm251_mesh_offset(float4 p) { return dm251_shift(p, 0.5f); }
+            [[visible]] float4 dm251_frag_tint(float4 c) { return c * 0.5f; }
+
+            struct Payload { float4 origin[4]; };
+            struct V { float4 position [[position]]; float2 uv; };
+            struct P { float4 color [[flat]]; uint port [[viewport_array_index]]; };
+            using Quad = mesh<V, P, 4, 2, topology::triangle>;
+
+            [[object, max_total_threads_per_threadgroup(4)]]
+            void linked_object(object_data Payload& out [[payload]], mesh_grid_properties grid,
+                               constant float4* origins [[buffer(0)]],
+                               visible_function_table<float(uint)> objFns [[buffer(1)]],
+                               uint lane [[thread_index_in_threadgroup]]) {
+                out.origin[lane & 3] = dm251_shift(origins[lane & 3], objFns[0](lane));
+                if (lane == 0)
+                    grid.set_threadgroups_per_grid(uint3(2, 1, 1));
+            }
+            [[mesh, max_total_threads_per_threadgroup(2)]]
+            void linked_mesh(Quad out, const object_data Payload& in [[payload]],
+                             visible_function_table<float4(float4)> meshFns [[buffer(1)]],
+                             uint3 group [[threadgroup_position_in_grid]]) {
+                const float4 origin = meshFns[0](in.origin[group.x & 3]);
+                for (uint i = 0; i < 4; ++i)
+                    out.set_vertex(i, V{origin + float4(i & 1, i >> 1, 0, 0), float2(i & 1, i >> 1)});
+                for (uint i = 0; i < 6; ++i)
+                    out.set_index(i, uchar(i < 3 ? i : 6 - i));
+                out.set_primitive(0, P{float4(1, 0, 0, 1), 0});
+                out.set_primitive(1, P{float4(0, 1, 0, 1), 1});
+                out.set_primitive_count(2);
+            }
+            struct In { V v; P p; };
+            fragment float4 linked_frag(In in [[stage_in]],
+                                        visible_function_table<float4(float4)> fragFns [[buffer(1)]]) {
+                return dm251_shift(fragFns[0](in.p.color), in.v.uv.x);
+            }
+        )msl";
+        auto linkedLib = [device newLibraryWithSource:kLinkedSrc options:callOpts error:&error];
+        require(linkedLib != nil, error.localizedDescription.UTF8String ?: "dm251 compile linked mesh library");
+
+        auto fnObjBias = [linkedLib newFunctionWithName:@"dm251_obj_bias"];
+        auto fnMeshOff = [linkedLib newFunctionWithName:@"dm251_mesh_offset"];
+        auto fnFragTint = [linkedLib newFunctionWithName:@"dm251_frag_tint"];
+
+        auto* mDesc = [MTLMeshRenderPipelineDescriptor new];
+        mDesc.objectFunction = [linkedLib newFunctionWithName:@"linked_object"];
+        mDesc.meshFunction = [linkedLib newFunctionWithName:@"linked_mesh"];
+        mDesc.fragmentFunction = [linkedLib newFunctionWithName:@"linked_frag"];
+        mDesc.objectLinkedFunctions.functions = @[fnObjBias];
+        mDesc.meshLinkedFunctions.functions = @[fnMeshOff];
+        mDesc.fragmentLinkedFunctions.functions = @[fnFragTint];
+        mDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        auto linkedPSO = pipeline(mDesc);
+        require(linkedPSO != nil, error.localizedDescription.UTF8String ?: "dm251 linked mesh PSO");
+
+        auto* vtDesc = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+        vtDesc.functionCount = 2;
+        auto objVT = [linkedPSO newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageObject];
+        auto meshVT = [linkedPSO newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageMesh];
+        auto fragVT = [linkedPSO newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageFragment];
+        auto objHandle = [linkedPSO functionHandleWithFunction:fnObjBias stage:MTLRenderStageObject];
+        auto meshHandle = [linkedPSO functionHandleWithFunction:fnMeshOff stage:MTLRenderStageMesh];
+        auto fragHandle = [linkedPSO functionHandleWithFunction:fnFragTint stage:MTLRenderStageFragment];
+        require(objVT && meshVT && fragVT && objHandle && meshHandle && fragHandle,
+                "dm251 object, mesh and fragment visible function tables and handles");
+        [objVT setFunction:objHandle atIndex:0];
+        [meshVT setFunction:meshHandle atIndex:0];
+        [fragVT setFunction:fragHandle atIndex:0];
+
+        found = draws(^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setRenderPipelineState:linkedPSO];
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(encoder, sel_registerName("setObjectVisibleFunctionTable:atBufferIndex:"), objVT, 1);
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(encoder, sel_registerName("setMeshVisibleFunctionTable:atBufferIndex:"), meshVT, 1);
+            [encoder setFragmentVisibleFunctionTable:fragVT atBufferIndex:1];
+            [encoder drawMeshThreads:MTLSizeMake(5, 1, 1) threadsPerObjectThreadgroup:four threadsPerMeshThreadgroup:two];
+        });
+        done("dm251 visible function tables and dynamic libraries in mesh stages");
+        expect(found, {4 * kGroupVertices}, "oos" "m", 1, "mesh draw with dynamic library and visible function tables");
+
+        if (@available(macOS 26.0, *)) {
+            auto compiler4 = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&error];
+            const auto fn4 = [&](NSString* name) {
+                auto* f = [MTL4LibraryFunctionDescriptor new];
+                f.library = linkedLib;
+                f.name = name;
+                return f;
+            };
+            auto* d4 = [MTL4MeshRenderPipelineDescriptor new];
+            d4.objectFunctionDescriptor = fn4(@"linked_object");
+            d4.meshFunctionDescriptor = fn4(@"linked_mesh");
+            d4.fragmentFunctionDescriptor = fn4(@"linked_frag");
+            d4.objectStaticLinkingDescriptor.functionDescriptors = @[fn4(@"dm251_obj_bias")];
+            d4.meshStaticLinkingDescriptor.functionDescriptors = @[fn4(@"dm251_mesh_offset")];
+            d4.fragmentStaticLinkingDescriptor.functionDescriptors = @[fn4(@"dm251_frag_tint")];
+            d4.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            auto* dyn4 = [MTL4RenderPipelineDynamicLinkingDescriptor new];
+            dyn4.objectLinkingDescriptor.preloadedLibraries = @[dynLib];
+            dyn4.meshLinkingDescriptor.preloadedLibraries = @[dynLib];
+            dyn4.fragmentLinkingDescriptor.preloadedLibraries = @[dynLib];
+            auto pso4 = [compiler4 newRenderPipelineStateWithDescriptor:d4
+                                               dynamicLinkingDescriptor:dyn4
+                                                    compilerTaskOptions:nil
+                                                                  error:&error];
+            require(pso4 != nil, error.localizedDescription.UTF8String ?: "dm251 Metal 4 dynamic-linked mesh PSO");
+            auto vtObj4 = [pso4 newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageObject];
+            auto vtMesh4 = [pso4 newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageMesh];
+            auto vtFrag4 = [pso4 newVisibleFunctionTableWithDescriptor:vtDesc stage:MTLRenderStageFragment];
+            [vtObj4 setFunction:[pso4 functionHandleWithFunction:fnObjBias stage:MTLRenderStageObject] atIndex:0];
+            [vtMesh4 setFunction:[pso4 functionHandleWithFunction:fnMeshOff stage:MTLRenderStageMesh] atIndex:0];
+            [vtFrag4 setFunction:[pso4 functionHandleWithFunction:fnFragTint stage:MTLRenderStageFragment] atIndex:0];
+
+            auto tblObj = dm221Fixture::table(device, 3, 0, 0);
+            auto tblMesh = dm221Fixture::table(device, 3, 0, 0);
+            auto tblFrag = dm221Fixture::table(device, 3, 0, 0);
+            [tblObj setAddress:origins.gpuAddress atIndex:0];
+            [tblObj setResource:vtObj4.gpuResourceID atBufferIndex:1];
+            [tblMesh setResource:vtMesh4.gpuResourceID atBufferIndex:1];
+            [tblFrag setResource:vtFrag4.gpuResourceID atBufferIndex:1];
+
+            auto q4 = [device newMTL4CommandQueue];
+            auto cb4 = [device newCommandBuffer];
+            auto* pass4 = [MTL4RenderPassDescriptor new];
+            pass4.colorAttachments[0].texture = target;
+            pass4.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass4.colorAttachments[0].storeAction = MTLStoreActionStore;
+            const auto before4 = watch();
+            [cb4 beginCommandBufferWithAllocator:[device newCommandAllocator]];
+            auto enc4 = [cb4 renderCommandEncoderWithDescriptor:pass4];
+            [enc4 setRenderPipelineState:pso4];
+            [enc4 setArgumentTable:tblObj atStages:MTLRenderStageObject];
+            [enc4 setArgumentTable:tblMesh atStages:MTLRenderStageMesh];
+            [enc4 setArgumentTable:tblFrag atStages:MTLRenderStageFragment];
+            [enc4 drawMeshThreads:MTLSizeMake(5, 1, 1) threadsPerObjectThreadgroup:four threadsPerMeshThreadgroup:two];
+            [enc4 endEncoding];
+            [cb4 endCommandBuffer];
+            dm221Fixture::ok(dm221Fixture::commit(q4, {cb4}), "Metal 4 mesh visible function tables + dynamic libraries");
+            expect(seen(before4), {4 * kGroupVertices}, "oosm", 1,
+                   "Metal 4 mesh draw with dynamic library, visible function tables and partial object threadgroups");
+        }
+    }
+
     // Refused by name.
     const auto refuses = [&](NSString* word, void (^encode)(id<MTLRenderCommandEncoder>)) {
         draws(encode);
         require(failure && [failure containsString:word], failure.UTF8String ?: word.UTF8String);
     };
-    refuses(@"partial object threadgroup", ^(id<MTLRenderCommandEncoder> encoder) {
-        [encoder setRenderPipelineState:quads];
-        [encoder drawMeshThreads:MTLSizeMake(5, 1, 1) threadsPerObjectThreadgroup:four threadsPerMeshThreadgroup:two];
-    });
     refuses(@"no mesh pipeline", ^(id<MTLRenderCommandEncoder> encoder) {
         [encoder setRenderPipelineState:plain];
         [encoder drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:none threadsPerMeshThreadgroup:two];

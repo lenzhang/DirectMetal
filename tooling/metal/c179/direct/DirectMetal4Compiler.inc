@@ -183,6 +183,9 @@ static bool direct4IsOpen(MTL4RenderPipelineColorAttachmentDescriptor* a)
 @public
     MTL4MeshRenderPipelineDescriptor* _source;
     MTLMeshRenderPipelineDescriptor* _metal3;
+    NSArray* _objectPreloaded;
+    NSArray* _meshPreloaded;
+    NSArray* _fragmentPreloaded;
     MTLRenderPipelineReflection* _reflected;
     NAMDirectMeshPipeline* _general;   // without depth and stencil: made first, for the pipeline's answers
     std::mutex _passMutex;
@@ -201,6 +204,18 @@ static bool direct4IsOpen(MTL4RenderPipelineColorAttachmentDescriptor* a)
     auto& made = _passPipelines[{depth, stencil}];
     if (!made) {
         MTLMeshRenderPipelineDescriptor* descriptor = [_metal3 copy];
+        static auto attach = [](MTLMeshRenderPipelineDescriptor* target, const char* setter, const void* key, NSArray* libs) {
+            if (!libs.count)
+                return;
+            const SEL sel = sel_registerName(setter);
+            if ([target respondsToSelector:sel])
+                ((void (*)(id, SEL, id))objc_msgSend)(target, sel, libs);
+            else
+                objc_setAssociatedObject(target, key, libs, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        };
+        attach(descriptor, "setObjectPreloadedLibraries:", &directObjectPreloadedKey, _objectPreloaded);
+        attach(descriptor, "setMeshPreloadedLibraries:", &directMeshPreloadedKey, _meshPreloaded);
+        attach(descriptor, "setFragmentPreloadedLibraries:", &directFragmentPreloadedKey, _fragmentPreloaded);
         descriptor.depthAttachmentPixelFormat = depth;
         descriptor.stencilAttachmentPixelFormat = stencil;
         const auto options = _general ? MTLPipelineOptionNone : direct4Options(_source.options);
@@ -222,6 +237,11 @@ static bool direct4IsOpen(MTL4RenderPipelineColorAttachmentDescriptor* a)
 - (NSUInteger)objectThreadExecutionWidth { return _general.objectThreadExecutionWidth; }
 - (MTLSize)requiredThreadsPerMeshThreadgroup { return _source.requiredThreadsPerMeshThreadgroup; }
 - (MTLSize)requiredThreadsPerObjectThreadgroup { return _source.requiredThreadsPerObjectThreadgroup; }
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage
+{ return [_general functionHandleWithFunction:function stage:stage]; }
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor*)desc
+                                                             stage:(MTLRenderStages)stage
+{ return [_general newVisibleFunctionTableWithDescriptor:desc stage:stage]; }
 @end
 
 @implementation NAMDirect4RenderPipeline
@@ -312,10 +332,14 @@ static MTL4RenderPipelineDescriptor* direct4RenderDescriptor(MTL4PipelineDescrip
 static id<MTLRenderPipelineState> direct4MeshPipeline(id<MTLDevice> device, MTL4MeshRenderPipelineDescriptor* source,
                                                       MTL4RenderPipelineDynamicLinkingDescriptor* dynamic)
 {
-    if (dynamic)
-        throw std::invalid_argument("Metal 4 mesh pipelines with dynamic linking are not supported");
     if (source.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled)
         throw std::invalid_argument("Metal 4 mesh pipelines in indirect command buffers are not supported");
+    if (dynamic) {
+        for (MTL4PipelineStageDynamicLinkingDescriptor* stage in @[dynamic.objectLinkingDescriptor,
+                                                                   dynamic.meshLinkingDescriptor,
+                                                                   dynamic.fragmentLinkingDescriptor])
+            direct4RefuseBinaryFunctions(stage);
+    }
     auto* metal3 = [MTLMeshRenderPipelineDescriptor new];
     if (source.label)
         metal3.label = source.label;
@@ -347,6 +371,11 @@ static id<MTLRenderPipelineState> direct4MeshPipeline(id<MTLDevice> device, MTL4
     pipeline.label = source.label;
     pipeline->_source = source;
     pipeline->_metal3 = metal3;
+    if (dynamic) {
+        pipeline->_objectPreloaded = dynamic.objectLinkingDescriptor.preloadedLibraries;
+        pipeline->_meshPreloaded = dynamic.meshLinkingDescriptor.preloadedLibraries;
+        pipeline->_fragmentPreloaded = dynamic.fragmentLinkingDescriptor.preloadedLibraries;
+    }
     pipeline->_general = [pipeline pipelineForDepth:MTLPixelFormatInvalid stencil:MTLPixelFormatInvalid];
     gDirect4Mesh.store(true, std::memory_order_relaxed);
     return pipeline;

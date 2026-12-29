@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0090.
+# Piano modification: an emulated object function dispatched over multiple regions by drawMeshThreads: (partial object
+# threadgroups) indexes its output slot at base + WorkgroupId over ceil(threads_per_grid / L) under MultiRegion = 1,
+# while single-region and indirect draws keep WorkgroupId over NumWorkgroups.
+diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
+index 8ca1506..dc5d066 100644
+--- a/crates/metal2vulkan/src/lower/dispatch.rs
++++ b/crates/metal2vulkan/src/lower/dispatch.rs
+@@ -1020,6 +1020,28 @@ impl KernelDecl {
+         ))
+     }
+ 
++    /// The slot position and grid dimensions for an emulated object function's wrapper:
++    /// under `MultiRegion = 1` (the regions of `drawMeshThreads:`), `(base + WorkgroupId,
++    /// ⌈threads_per_grid / L⌉)`; under `MultiRegion = 0` (`drawMeshThreadgroups:` and indirect
++    /// draws), `(WorkgroupId, NumWorkgroups)`, keeping the unwrapped dispatch grid.
++    pub fn dispatch_slot_groups(
++        &self,
++        fb: &mut FunctionBuilder<'_>,
++        region: &mut RegionFn<'_>,
++    ) -> BResult<(SValue, SValue)> {
++        let (base, l) = self.region(fb, region)?;
++        let pos = self.group_pos(fb, base)?;
++        let groups = self.load(fb, self.num_workgroups)?;
++        let grid = match self.region_threads(fb, region)? {
++            Some((mr, t)) => {
++                let multi = self.ceil_div(fb, t, l)?;
++                fb.select(mr, multi, groups)?
++            }
++            None => groups,
++        };
++        Ok((pos, grid))
++    }
++
+     /// The words the entry wrapper computes the threadgroup's position and grid into, where it
+     /// does ([`DispatchPlan::wrapper_groups`]).
+     pub fn wrapper_groups(&self) -> Option<WrapperGroups> {
+diff --git a/crates/metal2vulkan/src/lower/mesh/mod.rs b/crates/metal2vulkan/src/lower/mesh/mod.rs
+index bef8a72..b90b321 100644
+--- a/crates/metal2vulkan/src/lower/mesh/mod.rs
++++ b/crates/metal2vulkan/src/lower/mesh/mod.rs
+@@ -2137,13 +2137,16 @@ fn emulated_object_wrapper(
+     fb.call(body, &[])?;
+     device_barrier(cx, &mut fb)?;
+     // Its slot: word `o · S` of the slots, `o = x + X · (y + Y · z)` its workgroup's linear index
+-    // in the dispatch, which runs Metal's threadgroups at their positions (no region of an
+-    // emulated draw has a base). The dispatch's grid, not the one Metal reports, which an indirect
+-    // draw's wrapped threads make smaller than the threadgroups it runs.
+-    let Some(k) = cx.decl.families.dispatch.kernel.as_ref() else {
++    // in the dispatch (`base + WorkgroupId` over `⌈threads_per_grid / L⌉` under `MultiRegion = 1`
++    // for partial `drawMeshThreads:` regions; `WorkgroupId` over `NumWorkgroups` otherwise,
++    // keeping the unwrapped dispatch grid for indirect draws).
++    let decl: &crate::lower::emit::Declared = cx.decl;
++    let Some(k) = decl.families.dispatch.kernel.as_ref() else {
+         return Err(cx.fail("an emulated object wrapper without its dispatch"));
+     };
+-    let (at, grid) = k.dispatch_groups(&mut fb)?;
++    let (at, grid) = k.dispatch_slot_groups(&mut fb, &mut |fb| {
++        cx.push_field(fb, PushField::DispatchRegion)
++    })?;
+     let [x, y, z] = [0, 1, 2].map(|i| fb.composite_extract(at, &[i]));
+     let [gx, gy] = [0, 1].map(|i| fb.composite_extract(grid, &[i]));
+     let yz = fb.binary(BinOp::IMul, gy?, z?)?;

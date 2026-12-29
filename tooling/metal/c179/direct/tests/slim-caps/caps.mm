@@ -116,13 +116,11 @@ struct Silent {
     const char* selectors;
 };
 static constexpr const char* tools = "for Apple's GPU tools, which are told there is nothing";
-static constexpr const char* noStage = "a tile pipeline takes no such argument, and no object or mesh function has a handle";
+static constexpr const char* noStage = "a tile pipeline takes no such argument";
 static constexpr Silent silent[] = {
     {"NAMDirectCommandBuffer", "no deadline, dashboard or shared indirection table exists here",
      "deadlineProfile encodeDashboard* setSharedIndirectionTable: sharedIndirectionTable"},
     {"NAMDirectRenderEncoder", noStage, "setTileVisible* setTileIntersection* setTileAcceleration* setThreadgroupMemoryLength:offset:atIndex:"},
-    {"NAMDirectRenderEncoder", "gap: tables of visible functions for object and mesh functions",
-     "setObjectVisibleFunctionTable* setMeshVisibleFunctionTable*"},
     {"NAMDirectRenderEncoder", "supportsRaytracingFromRender is NO",
      "setVertexAccelerationStructure:atBufferIndex: setFragmentAccelerationStructure:atBufferIndex:"},
     {"NAMDirectRenderEncoder", tools, "setToolsDispatchBufferSPI:atIndex:stages:"},
@@ -140,8 +138,7 @@ static constexpr Silent silent[] = {
     {"NAMDirectRenderPipeline", "mesh shaders are not emulated (requiresMeshShaderEmulation is NO)",
      "emulation* setEmulation* setUsesMeshShaderEmulation: usesMeshShaderEmulation"},
     {"NAMDirectRenderPipeline", noStage,
-     "meshFunctionHandle* objectFunctionHandle* tileFunctionHandle* newVisibleFunctionTableFromMesh* "
-     "newVisibleFunctionTableFromObject* newVisibleFunctionTableFromTile* newTileIntersection*"},
+     "tileFunctionHandle* newVisibleFunctionTableFromTile* newTileIntersection*"},
     {"NAMDirectRenderPipeline", tools,
      "vertexDebug* fragmentDebug* meshDebug* objectDebug* tileDebug* vertexGlobal* fragmentGlobal* meshGlobal* objectGlobal* "
      "tileGlobal* getVertexShaderTelemetryID getFragmentShaderTelemetryID newVertexShaderDebugInfo newFragmentShaderDebugInfo "

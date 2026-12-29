@@ -1267,15 +1267,24 @@ static NAMDirectTilePipeline* makeDirectTilePipeline(id<MTLDevice> device, MTLTi
     return pipeline;
 }
 
+static NSArray* directMeshStagePreloaded(MTLMeshRenderPipelineDescriptor* descriptor, const char* getter, const void* key)
+{
+    const SEL sel = sel_registerName(getter);
+    if ([descriptor respondsToSelector:sel])
+        return ((NSArray* (*)(id, SEL))objc_msgSend)(descriptor, sel);
+    return objc_getAssociatedObject(descriptor, key);
+}
+
 // An object or mesh function as the kernel that runs it.
 static NAMDirectComputePipeline* makeDirectMeshKernel(id<MTLDevice> device, id<MTLFunction> function, MTLFunctionType type,
-    NSUInteger most, MTLSize required, MTLLinkedFunctions* links, NSData* inputs, const native::DirectShaderArchiveAccess& archive,
-    NSArray<NAMDirectArgument*>* __strong* entries)
+    NSUInteger most, MTLSize required, MTLLinkedFunctions* links, NSArray* preloaded, NSData* inputs,
+    const native::DirectShaderArchiveAccess& archive, NSArray<NAMDirectArgument*>* __strong* entries)
 {
     auto* kernel = [MTLComputePipelineDescriptor new];
     kernel.computeFunction = function;
     kernel.maxTotalThreadsPerThreadgroup = most ?: required.width * required.height * required.depth;
     kernel.linkedFunctions = links;
+    kernel.preloadedLibraries = preloaded;
     auto* pipeline = makeDirectComputePipeline(device, kernel, archive, nil, type, inputs);
     *entries = directComputePipelineReflection(kernel).entries;
     for (NAMDirectArgument* entry in *entries) {
@@ -1309,20 +1318,23 @@ static NAMDirectMeshPipeline* makeDirectMeshPipeline(id<MTLDevice> device, MTLMe
         objectThreads = descriptor.requiredThreadsPerObjectThreadgroup;
         meshThreads = descriptor.requiredThreadsPerMeshThreadgroup;
     }
+    NSArray* objectPreloaded = directMeshStagePreloaded(descriptor, "objectPreloadedLibraries", &directObjectPreloadedKey);
+    NSArray* meshPreloaded = directMeshStagePreloaded(descriptor, "meshPreloadedLibraries", &directMeshPreloadedKey);
+    NSArray* fragmentPreloaded = directMeshStagePreloaded(descriptor, "fragmentPreloadedLibraries", &directFragmentPreloadedKey);
     NAMDirectComputePipeline* object = nil;
     NSData* payload = nil;
     __strong NSArray<NAMDirectArgument*>* found = nil;
     if (descriptor.objectFunction) {
         object = makeDirectMeshKernel(device, descriptor.objectFunction, MTLFunctionTypeObject,
                                       descriptor.maxTotalThreadsPerObjectThreadgroup, objectThreads,
-                                      descriptor.objectLinkedFunctions, nil, archive, &found);
+                                      descriptor.objectLinkedFunctions, objectPreloaded, nil, archive, &found);
         entries.objectEntries = found;
         const uint32_t bytes = object.computeInfo.payload_bytes;
         payload = [NSData dataWithBytes:&bytes length:sizeof(bytes)];
     }
     auto* mesh = makeDirectMeshKernel(device, descriptor.meshFunction, MTLFunctionTypeMesh,
                                       descriptor.maxTotalThreadsPerMeshThreadgroup, meshThreads,
-                                      descriptor.meshLinkedFunctions, payload, archive, &found);
+                                      descriptor.meshLinkedFunctions, meshPreloaded, payload, archive, &found);
     entries.meshEntries = found;
 
     auto* drawing = [MTLRenderPipelineDescriptor new];
@@ -1332,6 +1344,10 @@ static NAMDirectMeshPipeline* makeDirectMeshPipeline(id<MTLDevice> device, MTLMe
     drawing.fragmentFunction = descriptor.fragmentFunction;
     drawing.vertexLinkedFunctions = descriptor.meshLinkedFunctions;
     drawing.fragmentLinkedFunctions = descriptor.fragmentLinkedFunctions;
+    if (meshPreloaded)
+        drawing.vertexPreloadedLibraries = meshPreloaded;
+    if (fragmentPreloaded)
+        drawing.fragmentPreloadedLibraries = fragmentPreloaded;
     drawing.rasterSampleCount = descriptor.rasterSampleCount;
     drawing.alphaToCoverageEnabled = descriptor.alphaToCoverageEnabled;
     drawing.alphaToOneEnabled = descriptor.alphaToOneEnabled;
@@ -1348,8 +1364,16 @@ static NAMDirectMeshPipeline* makeDirectMeshPipeline(id<MTLDevice> device, MTLMe
     pipeline->gridMost = descriptor.maxTotalThreadgroupsPerMeshGrid ?: DirectMeshWork::gridTotal;
     if (descriptor.fragmentFunction) {
         const auto handles = render::looks_up_textures(pipeline->pipeline.get(), PIANO_RENDER_FRAGMENT);
-        if (handles || reflection)
-            entries.fragmentEntries = directFunctionStageReflection((NAMDirectFunction*)descriptor.fragmentFunction);
+        if (handles || reflection) {
+            auto* fragFn = (NAMDirectFunction*)descriptor.fragmentFunction;
+            if (drawing.fragmentLinkedFunctions || drawing.fragmentPreloadedLibraries.count || fragFn.dependencies.count) {
+                std::string note;
+                if (auto* reflected = directRenderPipelineReflection(drawing, note))
+                    entries.fragmentEntries = reflected.fragmentEntries;
+            }
+            if (!entries.fragmentEntries)
+                entries.fragmentEntries = directFunctionStageReflection(fragFn);
+        }
         if (handles)
             pipeline->argumentHandles[PIANO_RENDER_FRAGMENT] = directArgumentHandles(entries.fragmentEntries);
     }
@@ -2131,8 +2155,8 @@ static Class directBaseClass(id self)
 - (BOOL)supportsBufferWithAddressRanges { return NO; }
 - (BOOL)supportsHeapWithAddressRanges { return NO; }
 - (BOOL)supportsMeshShadersInICB { return NO; }
-- (BOOL)supportsMeshRenderDynamicLibraries { return NO; }
-- (BOOL)supportsFunctionPointersFromMesh { return NO; }
+- (BOOL)supportsMeshRenderDynamicLibraries { return YES; }
+- (BOOL)supportsFunctionPointersFromMesh { return YES; }
 - (BOOL)supportsDynamicAttributeStride { return YES; }    // setVertexBuffer:offset:attributeStride:atIndex:
 - (BOOL)supportsPipelineLibraries { return NO; }
 - (BOOL)supportsDeadlineProfile { return NO; }

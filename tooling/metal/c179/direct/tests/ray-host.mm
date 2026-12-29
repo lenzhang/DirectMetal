@@ -256,6 +256,7 @@ static void traceCPU(const native::Binding& binding, bool top, const DirectScene
 @implementation Trace {
     struct Slot { DirectSceneRef scene; };
     std::array<Slot,31> _buffers;
+    uint32_t _boundBuffers;
     id<MTLBuffer> _input, _output;
     bool _top;
 }

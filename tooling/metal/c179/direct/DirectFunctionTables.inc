@@ -49,6 +49,7 @@ static int directCreateLinkedRenderPipeline(piano_render_engine* engine, const p
 }
 
 static char directVertexLinks, directFragmentLinks;
+static char directObjectPreloadedKey, directMeshPreloadedKey, directFragmentPreloadedKey;
 static void directRenderLinks(id<MTLRenderPipelineState> pipeline, MTLRenderPipelineDescriptor* desc)
 {
     objc_setAssociatedObject(pipeline, &directVertexLinks, desc.vertexLinkedFunctions, OBJC_ASSOCIATION_COPY_NONATOMIC);
@@ -63,6 +64,17 @@ static uint32_t directFunctionWord(id owner, MTLRenderStages stage, NAMDirectFun
     if ([owner isKindOfClass:NAMDirectComputePipeline.class]) {
         auto* pipeline = (NAMDirectComputePipeline*)owner;
         return withDirectLinks(pipeline.linkedFunctions, pipeline.privateFunctions, pipeline.binaryFunctions, resolve);
+    }
+    if ([owner isKindOfClass:NAMDirectMeshPipeline.class]) {
+        auto* meshPipeline = (NAMDirectMeshPipeline*)owner;
+        if (stage == MTLRenderStageObject)
+            return meshPipeline->object ? directFunctionWord(meshPipeline->object, 0, function) : 0;
+        if (stage == MTLRenderStageMesh)
+            return meshPipeline->mesh ? directFunctionWord(meshPipeline->mesh, 0, function) : 0;
+        if (stage != MTLRenderStageFragment)
+            return 0;
+    } else if (stage != MTLRenderStageVertex && stage != MTLRenderStageFragment) {
+        return 0;
     }
     MTLLinkedFunctions* list = objc_getAssociatedObject(owner,
         stage == MTLRenderStageVertex ? &directVertexLinks : &directFragmentLinks);
@@ -178,9 +190,17 @@ static id directTable(Class cls, NAMDirectObject* pipeline, MTLRenderStages stag
 @implementation NAMDirectRenderPipeline (FunctionTables)
 - (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function stage:(MTLRenderStages)stage
 { return directHandle(self.device, self, stage, function); }
+- (id<MTLFunctionHandle>)objectFunctionHandleWithFunction:(id<MTLFunction>)function
+{ return [self functionHandleWithFunction:function stage:MTLRenderStageObject]; }
+- (id<MTLFunctionHandle>)meshFunctionHandleWithFunction:(id<MTLFunction>)function
+{ return [self functionHandleWithFunction:function stage:MTLRenderStageMesh]; }
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor*)desc
                                                              stage:(MTLRenderStages)stage
 { return directTable(NAMDirectVisibleTable.class, self, stage, desc.functionCount); }
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromObjectStageWithDescriptor:(MTLVisibleFunctionTableDescriptor*)desc
+{ return [self newVisibleFunctionTableWithDescriptor:desc stage:MTLRenderStageObject]; }
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableFromMeshStageWithDescriptor:(MTLVisibleFunctionTableDescriptor*)desc
+{ return [self newVisibleFunctionTableWithDescriptor:desc stage:MTLRenderStageMesh]; }
 - (id<MTLIntersectionFunctionTable>)newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor*)desc
                                                                        stage:(MTLRenderStages)stage
 { return directTable(NAMDirectIntersectionTable.class, self, stage, desc.functionCount); }
@@ -207,6 +227,8 @@ DIRECT_BIND_TABLE(, Intersection)
 @implementation NAMDirectRenderEncoder (FunctionTables)
 DIRECT_BIND_TABLE(Vertex, Visible)
 DIRECT_BIND_TABLE(Fragment, Visible)
+DIRECT_BIND_TABLE(Object, Visible)
+DIRECT_BIND_TABLE(Mesh, Visible)
 DIRECT_BIND_TABLE(Vertex, Intersection)
 DIRECT_BIND_TABLE(Fragment, Intersection)
 @end

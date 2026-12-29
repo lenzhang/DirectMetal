@@ -9,8 +9,8 @@
 // Every one of these dispatches runs in front of the pass, unless a barrier of the pass makes the object or mesh functions
 // wait for its earlier draws: then the replay ends the pass there and goes on behind them, as for a tile function.
 //
-// Refused by name: vertex amplification of a mesh pipeline, mesh draws in indirect command buffers, functions that use buffer
-// 29 or 30, and an object threadgroup that drawMeshThreads: leaves partial.
+// Refused by name: vertex amplification of a mesh pipeline, mesh draws in indirect command buffers, and functions that use
+// buffer 29 or 30.
 
 // The words of a draw's work buffer, which the translator's bind/mesh_scan.rs and lower/mesh/work.rs define.
 struct DirectMeshWork {
@@ -190,6 +190,7 @@ struct DirectMeshState {
         DirectMeshMemory::Range work, records;
         MTLSize objects, meshes;               // threadgroups; the meshes' only without a scan
         MTLSize objectThreads, meshThreads;
+        std::optional<MTLSize> objectThreadGrid; // threads, when drawMeshThreads: runs an object stage
         id<MTLBuffer> indirect;
         NSUInteger indirectOffset;
         NSUInteger viewports;
@@ -341,7 +342,8 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
 
 // `groups` counts the first stage's threadgroups, which `indirect` holds instead for an indirect draw.
 - (void)drawMesh:(MTLSize)groups indirect:(id<MTLBuffer>)indirect offset:(NSUInteger)offset
-   objectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads __attribute__((objc_direct))
+   objectThreads:(MTLSize)objectThreads meshThreads:(MTLSize)meshThreads
+objectThreadGrid:(std::optional<MTLSize>)objectThreadGrid __attribute__((objc_direct))
 {
     try {
         if (![self recordArena])
@@ -353,7 +355,7 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
         const auto& meshInfo = pipeline->mesh.computeInfo;
         const auto count = [](MTLSize size) { return __uint128_t(size.width) * size.height * size.depth; };
         const auto total = indirect ? 0 : count(groups);
-        if (!indirect && !total)
+        if (!indirect && (!total || (objectThreadGrid && !count(*objectThreadGrid))))
             return;
         if (!count(meshThreads) || (pipeline->object && !count(objectThreads)))
             throw std::invalid_argument("Direct mesh draw has an empty threadgroup");
@@ -369,7 +371,8 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
         auto& state = [self meshState];
         auto& memory = [_commandBuffer meshMemory];
         DirectMeshState::Draw draw{.pipeline = pipeline, .bindings = {state.bindings[0], state.bindings[1]},
-            .objects = groups, .objectThreads = objectThreads, .meshThreads = meshThreads, .indirect = indirect,
+            .objects = groups, .objectThreads = objectThreads, .meshThreads = meshThreads,
+            .objectThreadGrid = objectThreadGrid, .indirect = indirect,
             .indirectOffset = offset, .viewports = std::max<NSUInteger>(_state.viewports.count, 1),
             .scanned = indirect || pipeline->object};
         std::unique_lock lock(memory.mutex);
@@ -421,7 +424,7 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
 - (void)drawMeshThreadgroups:(MTLSize)groups threadsPerObjectThreadgroup:(MTLSize)objectThreads
    threadsPerMeshThreadgroup:(MTLSize)meshThreads
 {
-    [self drawMesh:groups indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads];
+    [self drawMesh:groups indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads objectThreadGrid:std::nullopt];
 }
 - (void)drawMeshThreads:(MTLSize)threads threadsPerObjectThreadgroup:(MTLSize)objectThreads
     threadsPerMeshThreadgroup:(MTLSize)meshThreads
@@ -433,14 +436,10 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
         [self fail:@"Direct mesh draw has an empty threadgroup"];
         return;
     }
-    // A mesh function runs whole threadgroups (the translator's notes of the M5 Pro); a partial object threadgroup is not implemented.
-    if (object && (threads.width % local.width || threads.height % local.height || threads.depth % local.depth)) {
-        [self fail:@"unsupported Direct mesh draw with a partial object threadgroup"];
-        return;
-    }
     const auto over = [](NSUInteger n, NSUInteger d) { return n / d + (n % d != 0); };
     [self drawMesh:MTLSizeMake(over(threads.width, local.width), over(threads.height, local.height), over(threads.depth, local.depth))
-          indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads];
+          indirect:nil offset:0 objectThreads:objectThreads meshThreads:meshThreads
+  objectThreadGrid:object ? std::optional<MTLSize>(threads) : std::nullopt];
 }
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset
                    threadsPerObjectThreadgroup:(MTLSize)objectThreads threadsPerMeshThreadgroup:(MTLSize)meshThreads
@@ -449,7 +448,8 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
         [self fail:@"missing Direct indirect mesh draw arguments"];
         return;
     }
-    [self drawMesh:MTLSizeMake(0, 0, 0) indirect:indirect offset:offset objectThreads:objectThreads meshThreads:meshThreads];
+    [self drawMesh:MTLSizeMake(0, 0, 0) indirect:indirect offset:offset objectThreads:objectThreads meshThreads:meshThreads
+  objectThreadGrid:std::nullopt];
 }
 
 // The dispatches of one phase, each stage in an encoder of its own.
@@ -509,6 +509,8 @@ DIRECT_MESH_STAGE(Mesh, DirectMeshState::Mesh)
             };
             if (stage == DirectMeshState::Object && draw.indirect)
                 launch(DirectMeshWork::objectDispatch);
+            else if (stage == DirectMeshState::Object && draw.objectThreadGrid)
+                [compute dispatchThreads:*draw.objectThreadGrid threadsPerThreadgroup:threads];
             else if (stage == DirectMeshState::Object)
                 [compute dispatchThreadgroups:draw.objects threadsPerThreadgroup:threads];
             else if (draw.scanned)
