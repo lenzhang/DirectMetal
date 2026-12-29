@@ -193,8 +193,11 @@ patches=(
   "$here/air/0089-translator-number-of-control-points.patch"
   # Weather's particle pass (1225): an argument buffer's texture, sampler or function table is one row's
   # read, not a 16-step search (HandleDomain::SlottedTable; HandleTable.hpp makes the IDs and the rows).
-  # Kept last.
   "$here/air/0078-translator-slotted-handle-tables.patch"
+  # Weather's particle pass & dynamic pointers (1230): CompactResidentTable searches the resident set in a
+  # wave-uniform loop (0 unrolled steps, ceil(log2 N) iterations) and drops unread ExecutionStatus miss atomics,
+  # keeping read-only pointer fragment shaders on Early-Z / LRZ and reusing one stage upload across draws.
+  "$here/air/0090-translator-compact-resident-pointer-domain.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
@@ -274,7 +277,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1963 adds 0083 (system shader operations: refusals become translations).
   # 1964 copies by halves where both places are known to a multiple of two (0086).
   # 1965 asks the device for the residency a function reads (0088).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1965;/' \
+  # 1966 searches resident pointer tables by a compact loop without unread ExecutionStatus atomics (0090).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1966;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

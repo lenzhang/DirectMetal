@@ -11,7 +11,8 @@ pub(crate) mod library_cache {
 use metal2vulkan::{
     Budget,
     device::{
-        ApiVersion, Device, DeviceDescription, DevicePolicy, FormatProperties, HandleDomain, ResidencyPolicy, VkExtension, VkFeature,
+        ApiVersion, Device, DeviceDescription, DevicePolicy, FormatProperties, HandleDomain, PointerDomain,
+        ResidencyPolicy, VkExtension, VkFeature,
     },
     library::{Function, FunctionStage, Library},
     metal::{DataType, PatchType, PixelFormat, TessellationControlPointIndexType, TessellationFactorStepFunction,
@@ -30,6 +31,7 @@ use metal2vulkan::{
 // (HandleTable.hpp): a shader reads an ID's one row instead of searching for it.
 pub(crate) fn device_policy() -> DevicePolicy {
     let mut policy = DevicePolicy::UNTRUSTED;
+    policy.pointer_domain = PointerDomain::CompactResidentTable;
     policy.handle_domain = HandleDomain::SlottedTable;
     policy.residency = ResidencyPolicy::Device;
     policy

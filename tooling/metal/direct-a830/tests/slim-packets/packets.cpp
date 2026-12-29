@@ -323,8 +323,8 @@ void alternating(Test& t)
     const auto all = t.encode(encoder);
     equal(all.preparations, 6, "preparations for three pipelines in turns");
     equal(blocks(all.rendering, SB6_VS_SHADER), 3, "vertex blocks uploaded");
-    // A function that checks its pointers has a status word for each draw.
-    equal(blocks(all.rendering, SB6_FS_SHADER), 2 + 8, "fragment blocks uploaded");
+    // Read-only dynamic pointers under CompactResidentTable carry no per-draw ExecutionStatus word.
+    equal(blocks(all.rendering, SB6_FS_SHADER), 3, "fragment blocks uploaded");
     t.each_as_alone(encoder, all);
 }
 

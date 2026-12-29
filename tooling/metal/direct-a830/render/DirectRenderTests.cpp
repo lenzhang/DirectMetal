@@ -7397,6 +7397,86 @@ void argument_pointers(std::span<const uint8_t> library)
     encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
     const auto commands = f.engine.encode(encoder);
     require(has_op(commands.streams().front().rendering, CP_LOAD_STATE6_FRAG), "fragment physical root upload");
+
+    // CompactResidentTable regression guard (Apple Weather heavy-cloud particle shader pattern):
+    // 1) No unread ExecutionStatus buffer (status_dword == UINT32_MAX), so consecutive draws with
+    //    unchanged bindings reuse one stage upload with zero per-draw status reallocations.
+    // 2) No dead global miss-counter atomics in ir3 ISA, preserving Early-Z and LRZ on read-only
+    //    argument-buffer pointer fragment shaders.
+    auto weather_desc = pipeline(library, "quad_vs", "weather_particle_fs", rop::PixelFormat::BGRA8Unorm);
+    weather_desc.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+    const auto weather = f.engine.create_render_pipeline(weather_desc);
+    gfx::StageBindings weather_binds{};
+    const auto weather_upload = weather.stage_data(gfx::Program::Fragment, weather_binds);
+    require(weather_upload.root_dword != UINT32_MAX && weather_upload.status_dword == UINT32_MAX &&
+            !weather_upload.writes_memory,
+            "CompactResidentTable omits unread ExecutionStatus dword on read-only pointer fragment shaders");
+
+    const auto measure_fs_blocks = [&](unsigned draw_count) {
+        Fixture g;
+        const auto tint_buf = buffer(g.engine, std::array<float, 16>{
+            0.8f, 0.85f, 0.95f, 1.0f,  0.7f, 0.75f, 0.9f, 1.0f,
+            0.6f, 0.65f, 0.8f,  1.0f,  0.5f, 0.55f, 0.7f, 1.0f});
+        const auto motion_buf = buffer(g.engine, std::array<float, 16>{
+            0.02f, 0.01f, 0.0f, 0.0f,  0.01f, 0.02f, 0.0f, 0.0f,
+            0.0f,  0.0f,  0.0f, 0.0f,  0.0f,  0.0f,  0.0f, 0.0f});
+        const auto scale_buf = buffer(g.engine, std::array<float, 8>{1.0f, 0.0f, 1.0f, 0.25f, 0.5f, 0.5f, 1.0f, 1.0f});
+        const auto opacity_buf = buffer(g.engine, std::array<float, 4>{0.6f, 0.5f, 0.4f, 0.2f});
+        const auto arg_buf = buffer(g.engine, std::array<uint64_t, 4>{
+            tint_buf.gpu_address(), motion_buf.gpu_address(), scale_buf.gpu_address(), opacity_buf.gpu_address()});
+        const auto vs_zero = buffer(g.engine, std::array{0.f, 0.f, 0.f, 0.f});
+        const auto prog = g.engine.create_render_pipeline(weather_desc);
+        RenderPass p{.width = 64, .height = 32, .latency_sensitive = true};
+        p.colors[0] = color(g.engine.allocate(8192), 256);
+        p.depth = depth(g.engine, 64, 32);
+        RenderEncoder enc(p);
+        g.bind(enc, prog);
+        enc.vertex().buffers[1] = {vs_zero};
+        enc.fragment().buffers[4] = {arg_buf};
+        auto res = std::make_shared<IndirectResources>();
+        res->buffers = {{tint_buf}, {motion_buf}, {scale_buf}, {opacity_buf}};
+        enc.fragment().indirect = res;
+        enc.state().depth_stencil = {false, rop::CompareFunction::Less};
+        for (unsigned i = 0; i < draw_count; ++i)
+            enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+        const auto cmd = g.engine.encode(enc);
+        const auto regs = draw_registers(cmd.streams().front()).front();
+        require(regs.at(REG_A6XX_RB_DEPTH_PLANE_CNTL) == A6XX_EARLY_Z &&
+                regs.at(GRAS_SU_DEPTH_PLANE_CNTL(A8XX).reg) == A6XX_EARLY_Z,
+                "read-only argument-buffer pointer fragment shader emits hardware EARLY_Z on RB and GRAS");
+        std::set<uint64_t> fs_ubos;
+        for (const auto& pkt : packets(cmd.streams().front().rendering)) {
+            if (!pkt.register_write && pkt.id == CP_LOAD_STATE6_FRAG && pkt.payload.size() >= 5 &&
+                pkt_field_get(CP_LOAD_STATE6_0_STATE_BLOCK, pkt.payload[0]) == SB6_FS_SHADER &&
+                pkt_field_get(CP_LOAD_STATE6_0_STATE_TYPE, pkt.payload[0]) == ST6_UBO &&
+                pkt_field_get(CP_LOAD_STATE6_0_STATE_SRC, pkt.payload[0]) == SS6_DIRECT) {
+                fs_ubos.insert((uint64_t(pkt.payload[4] & A6XX_UBO_1_BASE_HI__MASK) << 32) | pkt.payload[3]);
+            }
+        }
+        g.submit(cmd);
+        return fs_ubos.size();
+    };
+    const auto blocks_1 = measure_fs_blocks(1);
+    const auto blocks_16 = measure_fs_blocks(16);
+    require(blocks_1 == 1 && blocks_16 == 1,
+            "16 consecutive Weather particle draws reuse one fragment driver-UBO upload (" +
+            std::to_string(blocks_1) + " vs " + std::to_string(blocks_16) + ")");
+
+    if (!std::getenv("PIANO_TEST_NO_DISASSEMBLY")) {
+        const auto& fs = weather.program(gfx::Program::Fragment);
+        char* raw = nullptr;
+        size_t bytes = 0;
+        FILE* stream = open_memstream(&raw, &bytes);
+        require(stream != nullptr, "weather-particle disassembly stream");
+        isa_decode_options options{};
+        options.gpu_id = 830;
+        ir3_isa_disasm(const_cast<uint32_t*>(fs.binary.data()), int(fs.instruction_units * 128), stream, &options);
+        fclose(stream);
+        const std::string text(raw ? raw : "", bytes);
+        std::free(raw);
+        require(text.find("atomic") == std::string::npos,
+                "CompactResidentTable emits zero global atomics in read-only pointer fragment ISA");
+    }
 }
 
 // A pass ends early so that the CPU can read what its draws wrote (an indirect command buffer), and goes on.

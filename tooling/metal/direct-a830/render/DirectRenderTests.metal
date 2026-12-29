@@ -704,6 +704,31 @@ fragment float4 pointer_fs(Varying in [[stage_in]], constant PointerArgs& args [
     return args.colors[uint(in.uv.x > 0.5f)];
 }
 
+// Weather-shaped multi-pointer particle fragment shader: 4 resident buffer pointers and 11 reads per pixel,
+// read-only so Early-Z / LRZ and stage-upload reuse must stay active under CompactResidentTable.
+struct WeatherParticleArgs {
+    device const float4* tint [[id(0)]];
+    device const float4* motion [[id(1)]];
+    device const float2* uv_scale [[id(2)]];
+    device const float* opacity [[id(3)]];
+};
+fragment float4 weather_particle_fs(Varying in [[stage_in]], constant WeatherParticleArgs& args [[buffer(4)]]) {
+    const uint idx = uint(in.uv.x > 0.5f);
+    const float4 c0 = args.tint[idx];
+    const float4 c1 = args.tint[idx + 2u];
+    const float4 m0 = args.motion[idx];
+    const float4 m1 = args.motion[idx + 2u];
+    const float2 s0 = args.uv_scale[idx];
+    const float2 s1 = args.uv_scale[idx + 1u];
+    const float2 s2 = args.uv_scale[0];
+    const float a0 = args.opacity[idx];
+    const float a1 = args.opacity[idx + 1u];
+    const float a2 = args.opacity[2u];
+    const float a3 = args.opacity[3u];
+    const float3 rgb = mix(c0.rgb, c1.rgb, saturate(in.uv.x * s0.x + s1.y)) + (m0.rgb - m1.rgb) * s2.x;
+    return float4(rgb, saturate((a0 + a1) * 0.5f + (a2 - a3) * 0.25f));
+}
+
 // A store through an argument-buffer pointer: the root table makes this
 // stage a writer of every buffer it reaches; pointer_fs above only reads.
 struct StorePointerArgs { device float4* colors [[id(0)]]; };
