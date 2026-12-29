@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-1769aa"></a>
+  <a href="VERSION"><img alt="v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal takes Metal render and compute commands to the Adreno 830 without a 
 The same driver composites windows, renders browser content and runs MLX kernels. For a shader issue,
 start at the compiler service. For a bad frame, follow the command buffer through PM4 submission and scanout.
 
-**v1.0.0** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
+**v1.2.0** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
 Device measurements and host checks for individual paths are listed in the table below.
 
 - The **Direct runtime** emits Gen8 PM4 packets. The kernel switches among four hardware rings at submission boundaries. GMEM rendering replays state for each tile.
@@ -43,7 +43,7 @@ Device measurements and host checks for individual paths are listed in the table
 ## Quick start · Update the installed driver
 
 On the target system, use a pack-aware `piano-update` (as of `v1.0.0`, its POSIX `sh` installer handles `.tar.gz` natively with stock macOS tools — no Python 3.11+ or `zstd` required).
-Download `directmetal-1.0.0-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.0.0) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
+Download `directmetal-1.2.0-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.2.0) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
 The manifest is unsigned; verify the **manifest** digest against `SHA256SUMS`. Installation runs only if the dry run succeeds.
 
 ```sh
@@ -96,12 +96,14 @@ flowchart TB
 | ✅ | Render, compute, blit | Direct PM4 submission, tile rendering, buffer and texture copies. |
 | ✅ | Desktop scanout | Linear and eligible UBWC5 frames. A compressed frame can go directly to the display engine. |
 | ✅ | Browser graphics | WebKit uses Mac2 and Chromium’s ANGLE uses Mac1 for ES 3 / WebGL 2. The gallery also shows a Chrome WebGPU run. |
-| 🟡 | Metal 3 / Metal 4 | Both family queries return true. Query individual features before choosing a pipeline. |
+| ✅ | Metal 3 / Metal 4 core paths | `MTLGPUFamilyMetal3`, `MTLGPUFamilyMetal4`, `Apple2/3/6/7` and `Mac2` return true. Argument Buffers Tier 2, Read-Write Textures Tier 2 (including 32-bit `R32Uint`/`R32Sint` storage-image atomics across vertex, fragment and compute stages, plus `ShaderAtomic`-only storage textures), Indirect Command Buffers, Rasterization Rate Maps and `MTL4CommandQueue`/`MTL4Compiler` ship enabled by default. Dynamic buffer pointers lower via `CompactResidentTable`, preserving hardware `EARLY_Z`/LRZ and cross-draw driver-UBO reuse on read-only pointer fragment shaders. |
+| ✅ | Mesh and object shaders | `supportsMeshShaders`, `supportsMeshRenderDynamicLibraries` and `supportsFunctionPointersFromMesh` ship enabled by default, covering direct, partial-threadgroup (`drawMeshThreads:` edge regions) and indirect draws, plus dynamic libraries and visible function tables across Object, Mesh and Fragment stages in Metal 3 and Metal 4 (mesh draws inside ICBs and mesh vertex amplification remain false). |
+| ✅ | Sparse heaps, sparse textures &amp; placement sparse | `supportsSparseHeaps`, `supportsSparseTextures` and `supportsPlacementSparse` ship enabled by default (64 KiB tiles, native hardware `sparse_color::resident()` residency answers, Metal 3 resource-state encoders and Metal 4 queue tile-mapping updates). |
+| 🟡 | Compute ray tracing | `supportsRaytracing` is enabled for compute BVH build, refit, copy, compaction, intersection function tables and ray queries; `supportsRaytracingFromRender` and `MTLHeap` acceleration-structure suballocation remain false. |
 | 🟡 | Apple1 · Maps | Returns false. In test W-310 with Apple1 enabled, VectorKit chose explicit imageblocks and **1,001/1,001** command buffers failed. Disabling Apple1 gave **0/193** failures in the comparison. |
 | 🟡 | Apple4 / Apple5 · backdrop blur | Both return false. Apple4 selected Core Animation’s compute blur, measured at **14.1 ms/frame** versus **4.1 ms/frame** for fragment blur, with desktop corruption observed on device. |
 | 🟡 | Tile functions | Limited to the implicit imageblock. Explicit `imageblockSampleLength` and general tile shader support remain unavailable. |
-| 🟡 | MLX | Selected matrix and quantized kernels have lowering tests. Throughput depends on model and workload. |
-| ❌ | Mesh shaders, ray tracing, sparse textures and heaps | These device queries return false. Compiler bitsets are unrelated to sparse GPU resources. |
+| ✅ | MLX | Lowering for 8×8 `simdgroup_matrix` multiply-accumulate, arbitrary-width integer reductions and paired halfword two-component `ISAM` loads. Throughput depends on model and workload. |
 | ❌ | Continuous VRR | The system can switch fixed refresh modes. The driver exposes no adaptive-sync range. |
 
 See the [family selection experiments](tooling/metal/c179/README.md) and [device answers](tooling/metal/c179/direct/DirectDevice.inc).
@@ -121,6 +123,8 @@ The display mode describes desktop tests. MLX reports tokens per second for sepa
 | Host-verified | MLX `affine_qmm_t`, bfloat16 gs64 b4, ISAM variant, 32×32×32 block, `df4bef3b8` | ISA analysis showed 160 → 0 lane exchanges and 24 → 19 registers |
 | Compiler measurement | One large QuartzCore blur shader, sparse bitsets, `5c309fd77` | Peak **713 MB → 275 MB**. Generated code matched across 546 functions compiled both ways. |
 | Host-verified | Pack updater on a simulated data volume | ABI and digest checks, dry run and recovery from failed rename |
+| Host-verified | Weather-shaped read-only multi-pointer particle fragment shader (`CompactResidentTable`) | IR3 disassembly emits **0 global atomics**, hardware depth-plane stays `EARLY_Z`, and 16 consecutive draws reuse **1** fragment driver-UBO upload |
+| Host-verified | Blender 4.2–5.3 multi-pass viewport pipeline (`dm-254`: offscreen `RGBA16Float` + `Depth32Float_Stencil8` + VS/FS 32-bit storage-image atomics + indirect `[[base_instance]]` + polyline overlay) | Pipeline compilation, reflection, two-pass rendering and readback copy complete with **0 errors** |
 | Reported · retest | Window drag at 120 Hz, median frame interval | **p50 8.33 ms**. Input-to-display latency was not measured. |
 | Reported · retest | Desktop blur, 10 layers | **4.62 ms** |
 | Reported · retest | Maps Satellite, explicit imageblock path avoided | **50.7–65.2 fps**, 0 command buffer (CB) errors |

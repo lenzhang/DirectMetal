@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-1769aa"></a>
+  <a href="VERSION"><img alt="v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 从窗口合成、浏览器绘图到 MLX 推理，这些工作负载共用同一套驱动。
 排查着色器问题可以从编译服务入手，排查画面异常则可以沿着命令缓冲区追踪 PM4 提交和最终显示输出。
 
-**v1.0.0** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
+**v1.2.0** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
 各路径的真机实测与主机验证范围见下文实测数据表。
 
 - **Direct 运行时**生成 Gen8 PM4 指令包。内核只在两次提交之间切换四条硬件环形队列，GMEM 渲染时为每个分块重放状态。
@@ -43,7 +43,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 ## 快速上手 · 热更新已安装的驱动
 
 目标系统需要支持增强包的 `piano-update`（自 `v1.0.0` 系列起内置纯 POSIX `sh` 解包，无需额外安装 Python 3.11+ 或 `zstd`）。
-从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.0.0) 下载 `directmetal-1.0.0-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
+从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.2.0) 下载 `directmetal-1.2.0-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
 清单未签名，请核对 `SHA256SUMS` 中**清单文件**的摘要。预检成功后，第三行才会执行安装。
 
 ```sh
@@ -96,12 +96,14 @@ flowchart TB
 | ✅ | 渲染、计算与复制 | 直接提交 PM4，支持分块渲染、缓冲区和纹理复制。 |
 | ✅ | 桌面输出 | 支持线性帧与符合条件的 UBWC5 压缩帧，显示引擎可直接读取压缩帧。 |
 | ✅ | 浏览器图形 | WebKit 通过 Mac2、Chromium 的 ANGLE 通过 Mac1 启用 ES 3 / WebGL 2。图集另有 Chrome WebGPU 实测画面。 |
-| 🟡 | Metal 3 / Metal 4 | 两项家族查询均返回真。选择管线前仍需查询具体功能。 |
+| ✅ | Metal 3 / Metal 4 核心路径 | `MTLGPUFamilyMetal3`、`MTLGPUFamilyMetal4`、`Apple2/3/6/7` 与 `Mac2` 返回真；默认启用 Argument Buffers Tier 2、Read-Write Textures Tier 2（含顶点、片元与计算阶段的 32 位 `R32Uint`/`R32Sint` 纹理原子操作及纯 `ShaderAtomic` 用途纹理）、间接命令缓冲区（ICB）、光栅化速率图（RRM）与 `MTL4CommandQueue`/`MTL4Compiler`；动态缓冲区指针采用 `CompactResidentTable` 紧凑循环，保留只读指针片元着色器的硬件 `EARLY_Z`/LRZ 与跨绘制常量块复用。 |
+| ✅ | 网格与对象着色器（Mesh / Object） | 默认启用 `supportsMeshShaders`、`supportsMeshRenderDynamicLibraries` 与 `supportsFunctionPointersFromMesh`；支持直接、非整除部分对象线程组（`drawMeshThreads:` 边缘分块）与间接绘制，以及 Metal 3 / Metal 4 下 Object、Mesh、Fragment 三阶段的动态库与可见函数表（ICB 内网格绘制与网格顶点放大仍返回假）。 |
+| ✅ | 稀疏堆、稀疏纹理与 Placement Sparse | 默认启用 `supportsSparseHeaps`、`supportsSparseTextures` 与 `supportsPlacementSparse`（64 KiB 页块，着色器 `sparse_color::resident()` 由硬件直接回答，支持 Metal 3 资源状态编码器与 Metal 4 队列页映射更新）。 |
+| 🟡 | 光线追踪（Compute Raytracing） | 默认启用计算阶段 `supportsRaytracing`（BVH 构建、更新、复制、压缩、相交函数表与 Ray Query）；渲染阶段光线追踪（`supportsRaytracingFromRender`）与 `MTLHeap` 加速结构子分配仍返回假。 |
 | 🟡 | Apple1 · 地图 | 返回假。W-310 测试中，启用 Apple1 时，VectorKit 选择显式 imageblock 路径，**1,001/1,001** 个命令缓冲区失败。关闭后对照组为 **0/193**。 |
 | 🟡 | Apple4 / Apple5 · 背景模糊 | 两者均返回假。启用 Apple4 会使 Core Animation 选择计算着色器模糊，实测 **14.1 ms/帧**，片元着色器路径为 **4.1 ms/帧**。真机还出现过桌面花屏。 |
 | 🟡 | Tile 函数 | 仅支持隐式 imageblock，显式 `imageblockSampleLength` 和通用 tile shader 仍不可用。 |
-| 🟡 | MLX | 已有部分矩阵和量化内核的指令转换测试，吞吐量取决于模型及负载。 |
-| ❌ | 网格着色器、光线追踪、稀疏纹理与稀疏堆 | 设备查询均返回假。编译器内部的稀疏位集与 GPU 稀疏资源是两种独立机制。 |
+| ✅ | MLX | 支持 `simdgroup_matrix` 8×8 矩阵乘加、任意位宽整数归约与相邻半字双分量 `ISAM` 合并读取，吞吐量取决于模型及负载。 |
 | ❌ | 连续可变刷新率（VRR） | 系统可切换固定刷新率模式，驱动未提供自适应同步范围。 |
 
 详见[家族查询对照实验](tooling/metal/c179/README.md)与[设备能力实现](tooling/metal/c179/direct/DirectDevice.inc)。
@@ -121,6 +123,8 @@ flowchart TB
 | 主机验证 | MLX `affine_qmm_t`，bfloat16 gs64 b4，ISAM 变体，32×32×32 分块，`df4bef3b8` | 指令分析显示每块线程间数据交换从 160 次降至 0 次，寄存器数从 24 降至 19 |
 | 编译器实测 | 单个大型 QuartzCore 模糊着色器，稀疏位集，`5c309fd77` | 峰值内存 **713 MB → 275 MB**。两种方式编译的 546 个函数生成的代码一致。 |
 | 主机验证 | 模拟数据卷上的增强包更新器 | 覆盖 ABI 和摘要校验、预检、重命名失败回滚 |
+| 主机验证 | 天气粒子类只读参数缓冲区多指针片元着色器（`CompactResidentTable`） | IR3 反汇编全局原子指令降至 **0 条**，硬件寄存器保持 `EARLY_Z`，连续 16 次绘制复用 **1 份**片元驱动 UBO |
+| 主机验证 | Blender 4.2–5.3 视口多通道管线（`dm-254`：离屏 `RGBA16Float` + `Depth32Float_Stencil8` + VS/FS 32 位图像原子 + 间接 `[[base_instance]]` + 折线叠加） | 管线编译、反射、双通道渲染与读回复制 **0 错误** |
 | 已报告，待复测 | 120 Hz 下拖动窗口，帧间隔中位数 | **p50 8.33 ms**。尚未测量从输入到显示的端到端延迟。 |
 | 已报告，待复测 | 桌面模糊，10 层 | **4.62 ms** |
 | 已报告，待复测 | 地图卫星视图，避开显式 imageblock 路径 | **50.7–65.2 fps**，命令缓冲区（CB）错误 0 次 |
