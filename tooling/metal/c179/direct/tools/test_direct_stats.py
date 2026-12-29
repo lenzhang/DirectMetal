@@ -40,16 +40,19 @@ class DirectStatsTests(unittest.TestCase):
         self.lines = FIXTURE.read_text().splitlines()
 
     def test_host_dump_keys_match_the_docs(self):
-        documented = documented_keys()
-        self.assertEqual(set(documented), set(direct_stats.GROUPS))
         dumps = direct_stats.parse(self.lines)
         self.assertEqual(len(dumps), 1)
         dump = dumps[0]
         self.assertTrue(dump["complete"])
         seen = {group: set(fields) - COMMON for group, fields in dump["groups"].items()}
+        seen["queue"] = set(dump["queues"][0]) - COMMON
+        self.assertEqual(set(seen), set(direct_stats.GROUPS))
+        if not DOCS.is_file():
+            self.skipTest(f"{DOCS} is only present in the full UniXNU-piano checkout")
+        documented = documented_keys()
+        self.assertEqual(set(documented), set(direct_stats.GROUPS))
         for queue in dump["queues"]:
             self.assertEqual(set(queue) - COMMON, documented["queue"])
-        seen["queue"] = set(dump["queues"][0]) - COMMON
         self.assertEqual(seen, documented)
 
     def test_values(self):

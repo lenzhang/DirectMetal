@@ -1839,7 +1839,8 @@ constexpr MTLTextureUsage kDirectTextureUsageBlockWritesOnly = MTLTextureUsage(0
 static bool directShaderWritable(tex::Format format, MTLTextureUsage usage)
 {
     return tex::format_info(format).storage() && !tex::xr_srgb(format) &&
-        (usage == MTLTextureUsageUnknown || (usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly)));
+        (usage == MTLTextureUsageUnknown ||
+         (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic | kDirectTextureUsageBlockWritesOnly)));
 }
 
 static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surface);
@@ -2254,6 +2255,7 @@ static std::optional<tex::ComponentMapping> directSwizzle(MTLTextureSwizzleChann
     return mapping;
 }
 static constexpr MTLTextureUsage directDefaultTextureUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                                                            MTLTextureUsageShaderAtomic |
                                                             MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
 
 // Exported by IOSurface and Metal, in none of their headers: how a surface was made, and what Metal adds to that.

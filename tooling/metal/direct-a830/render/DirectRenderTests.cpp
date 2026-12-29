@@ -7836,11 +7836,14 @@ void fragment_storage_order(std::span<const uint8_t> library)
 void fragment_storage_textures(std::span<const uint8_t> library)
 {
     for (const auto& [name, format, slot] : {std::tuple{"storage_double_fs", tex::Format::r32_uint, 0},
+                                             std::tuple{"storage_atomic_fs", tex::Format::r32_uint, 0},
+                                             std::tuple{"storage_atomic_sint_early_fs", tex::Format::r32_sint, 2},
                                              std::tuple{"storage_write_fs", tex::Format::bgra8_unorm, 0},
                                              std::tuple{"storage_last_fs", tex::Format::bgra8_unorm, 30}}) {
         Fixture f;
-        const auto program = f.engine.create_render_pipeline(
-            pipeline(library, "quad_vs", name, rop::PixelFormat::BGRA8Unorm));
+        auto desc = pipeline(library, "quad_vs", name, rop::PixelFormat::BGRA8Unorm);
+        desc.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+        const auto program = f.engine.create_render_pipeline(desc);
         require(program.program(gfx::Program::Fragment).bindless, "a fragment storage texture is bindless");
         const auto layout = tex::TextureLayout::create({.format = format, .width = 16, .height = 16});
         const auto image = iosurface(f.engine, 64, 64, present::kFourccBgra8, 4);
@@ -7849,9 +7852,11 @@ void fragment_storage_textures(std::span<const uint8_t> library)
         const auto encode = [&](const SampledTexture* texture) {
             RenderPass pass{.width = 16, .height = 16, .latency_sensitive = true};
             pass.colors[0] = color(target, 64);
+            pass.depth = depth(f.engine, 16, 16);
             RenderEncoder encoder(pass);
             f.bind(encoder, program);
             encoder.vertex().buffers[1] = {buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f})};
+            encoder.state().depth_stencil = {true, rop::CompareFunction::Less};
             if (texture)
                 encoder.set_texture(RenderStage::Fragment, slot, *texture);
             encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
@@ -7869,11 +7874,37 @@ void fragment_storage_textures(std::span<const uint8_t> library)
         const auto commands = encode(&written);
         const auto regs = draw_registers(commands.streams().front()).front();
         require(regs.at(REG_A6XX_SP_PS_CONFIG) & A6XX_SP_VS_CONFIG_BINDLESS_UAV, "fragment bindless storage enabled");
+        const uint32_t expected_z = std::string_view(name) == "storage_atomic_sint_early_fs" ? A6XX_EARLY_Z : A6XX_LATE_Z;
+        require(regs.at(REG_A6XX_RB_DEPTH_PLANE_CNTL) == expected_z,
+                "fragment storage atomic depth-plane mode matches [[early_fragment_tests]]");
         f.submit(commands);
         require(f.transport->stats().imported_writes == 1, "the draw writes its storage texture");
         require(refused(nullptr, "is written but unbound"), "an unbound written storage slot is refused");
         const SampledTexture read_only{{image.buffer}, layout, {}, 0, false};
         require(refused(&read_only, "may not write"), "a read-only binding of a written storage slot is refused");
+    }
+    // Vertex 32-bit storage-image atomic: bindless UAV enabled on VS, SYSMEM non-binning so vertex
+    // atomics never replay across binning + rendering passes.
+    {
+        Fixture f;
+        auto desc = pipeline(library, "storage_atomic_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm);
+        const auto program = f.engine.create_render_pipeline(desc);
+        require(program.program(gfx::Program::RenderingVertex).bindless, "a vertex storage atomic texture is bindless");
+        const auto layout = tex::TextureLayout::create({.format = tex::Format::r32_uint, .width = 16, .height = 16});
+        const auto image = f.engine.allocate(layout.size_bytes());
+        RenderPass pass{.width = 512, .height = 512, .prefer_gmem = true};
+        pass.colors[0] = color(f.engine.allocate(512 * 512 * 4), 512 * 4);
+        RenderEncoder encoder(pass);
+        encoder.set_pipeline(program);
+        encoder.set_texture(RenderStage::Vertex, 1, SampledTexture{{image}, layout, {}, 0, true});
+        encoder.draw({.primitive = vfd::PrimitiveType::Triangle, .vertex_count = 3, .instance_count = 1});
+        require(DirectRenderEngine::writes(encoder, image), "vertex storage-image atomic marks the backing written");
+        const auto commands = f.engine.encode(encoder);
+        const auto& stream = commands.streams().front();
+        require(stream.binning.empty(), "a vertex storage-image atomic does not run hardware binning");
+        const auto regs = draw_registers(stream).front();
+        require(regs.at(REG_A6XX_SP_VS_CONFIG) & A6XX_SP_VS_CONFIG_BINDLESS_UAV, "vertex bindless storage enabled");
+        f.submit(commands);
     }
     fragment_storage_order(library);
     // Review finding 3: no YES into a refusal. The profile leaves out the argument-buffer storage

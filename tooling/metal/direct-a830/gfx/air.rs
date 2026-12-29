@@ -435,6 +435,17 @@ fn pipeline_device(patch: bool, mesh: bool) -> Result<Device, String> {
             FormatProperties::from_legacy(flags, flags, F::VERTEX_BUFFER),
         );
     }
+    // 32-bit integer storage-image atomics in vertex and fragment stages (MTLGPUFamilyMetal3 /
+    // Apple7 + ReadWriteTextureTier2, Blender EEVEE-Next / Overlay-Next / Workbench-Next).
+    // Buffer features stay untouched so writing a texture_buffer in VS/FS stays refused.
+    for format in [T::R32_UINT, T::R32_SINT] {
+        if let Some(props) = desc.formats.formats.get_mut(&format) {
+            let atomic = vk::FormatFeatureFlags2::STORAGE_IMAGE
+                | vk::FormatFeatureFlags2::STORAGE_IMAGE_ATOMIC;
+            props.linear_tiling |= atomic;
+            props.optimal_tiling |= atomic;
+        }
+    }
     // The translator reads the synthetic attribute types only. Real fetch
     // formats and Metal's normalized conversions are selected by the VFD caller.
     for &format in VertexFormat::ALL {

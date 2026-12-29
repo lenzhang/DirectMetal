@@ -419,6 +419,7 @@ static bool
 lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *state)
 {
     struct lowering *lower = state;
+    bool writes = intr->intrinsic == nir_intrinsic_image_deref_store;
     switch (intr->intrinsic) {
     case nir_intrinsic_image_deref_load:
     case nir_intrinsic_image_deref_sparse_load:
@@ -426,8 +427,12 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     case nir_intrinsic_image_deref_size:
     case nir_intrinsic_image_deref_samples:
         break;
+    case nir_intrinsic_image_deref_atomic:
+    case nir_intrinsic_image_deref_atomic_swap:
+        writes = true;
+        break;
     default:
-        /* Any other access through an image variable (atomics) stays unlowered. */
+        /* Any other access through an image variable stays unlowered. */
         if (!strncmp(nir_intrinsic_infos[intr->intrinsic].name, "image_deref_", strlen("image_deref_")))
             lower->unsupported = true;
         return false;
@@ -436,7 +441,7 @@ lower_image(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     const struct gfx_air_resource *resource = deref && deref->deref_type == nir_deref_type_var ?
         find_resource(lower->air, deref->var->data.descriptor_set, deref->var->data.binding) : NULL;
     if (!storage_image(resource) ||
-        (intr->intrinsic == nir_intrinsic_image_deref_store && resource->kind != GFX_STORAGE_IMAGE_WRITE)) {
+        (writes && resource->kind != GFX_STORAGE_IMAGE_WRITE)) {
         lower->unsupported = true;
         return false;
     }

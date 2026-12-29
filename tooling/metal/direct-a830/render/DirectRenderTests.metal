@@ -1053,6 +1053,26 @@ fragment float4 storage_last_fs(float4 position [[position]], texture2d<float, a
     image.write(float4(0, 0, 1, 1), uint2(position.xy));
     return float4(0, 1, 0, 1);
 }
+// 32-bit storage-image atomics in vertex and fragment stages (Blender EEVEE-Next / Overlay-Next / ReadWriteTextureTier2).
+fragment float4 storage_atomic_fs(float4 position [[position]],
+                                  texture2d<uint, access::read_write> image [[texture(0)]]) {
+    const uint2 at = uint2(position.xy);
+    const uint prev = image.atomic_fetch_add(at, 1u).x;
+    const uint swapped = image.atomic_exchange(at, prev + 2u).x;
+    return float4(float(swapped & 1u), 1, 0, 1);
+}
+[[early_fragment_tests]]
+fragment float4 storage_atomic_sint_early_fs(float4 position [[position]],
+                                             texture2d<int, access::read_write> image [[texture(2)]]) {
+    const int prev = image.atomic_fetch_max(uint2(position.xy), -3).x;
+    return float4(0, float(prev <= 0), 0, 1);
+}
+vertex Varying storage_atomic_vs(uint vid [[vertex_id]],
+                                 texture2d<uint, access::read_write> image [[texture(1)]]) {
+    const uint prev = image.atomic_fetch_or(uint2(vid & 3u, (vid >> 1u) & 3u), 1u << (vid & 7u)).x;
+    const float2 xy = float2((vid & 1u) ? 3.0f : -1.0f, (vid & 2u) ? 3.0f : -1.0f);
+    return {float4(xy, float(prev & 1u) * 0.0f, 1.0f), float2(0.5f, 0.5f)};
+}
 // A read_write texture reached through an argument buffer: the graphics heap holds sampled
 // descriptors only, so the device profile answers no argument-buffer storage texture.
 struct StorageArguments {
