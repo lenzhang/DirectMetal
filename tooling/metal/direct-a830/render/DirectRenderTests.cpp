@@ -8297,7 +8297,8 @@ DirectShaderArchiveAccess::Record with_binary(const DirectShaderArchiveAccess::R
     return {record.key, std::make_shared<DirectCachedShader>(meta, bytes.data(), bytes.size())};
 }
 
-// A linked-pipeline record as an older artifact version has it: 11, whose
+// A linked-pipeline record as an older artifact version has it: 12, the layout before the locations a function
+// declares as float (twelve info words and not thirteen), 11, whose
 // ordinary stages say amplification 1 (that is a stage amplified for a count of one now), 10, the
 // layout before the slots whose elements may end inside a word (eleven info words and not twelve), 9, the
 // layout before the stages of a patch pipeline (a fragment flag instead of the mask of stages, eight
@@ -8305,7 +8306,7 @@ DirectShaderArchiveAccess::Record with_binary(const DirectShaderArchiveAccess::R
 // alone wrote 31 under the number 8), 7, whose stages place a runtime separate sampler in one
 // descriptor slot (before its linear twin), or 6, the layout before the merge of dual-source blending
 // (W-089) and GL's clip space (W-093), whose stages carry seven info words (either side's version 6
-// had one of the two fields). It reads a record of version `from` (12, today's, or an older one this helper wrote).
+// had one of the two fields). It reads a record of version `from` (13, today's, or an older one this helper wrote).
 // The key stays, so a renderer that read the record as its own would take it.
 DirectShaderArchiveAccess::Record stale_render_artifact(const DirectShaderArchiveAccess::Record& record, uint32_t from,
                                                         uint32_t version)
@@ -8331,7 +8332,7 @@ DirectShaderArchiveAccess::Record stale_render_artifact(const DirectShaderArchiv
         append(bytes, std::span<const gfx_air_spec>(reader.read<gfx_air_spec>()));
         append(bytes, std::span<const uint8_t>(reader.read<uint8_t>()));
         auto info = reader.read<uint32_t>();
-        require(info.size() == (from >= 11 ? 12 : from == 10 ? 11 : 8), "the version's info words");
+        require(info.size() == (from >= 13 ? 13 : from >= 11 ? 12 : from == 10 ? 11 : 8), "the version's info words");
         info.resize(version < 7 ? 7 : version < 10 ? 8 : version == 10 ? 11 : 12);
         info[4] = std::max(info[4], 1u);
         append(bytes, std::span<const uint32_t>(info));
@@ -8420,7 +8421,7 @@ void warm(std::span<const uint8_t> air)
             require(std::ranges::equal(first.program(stage).binary, rebuilt.program(stage).binary),
                     "the rebuilt shader binaries match a cold compile");
     };
-    for (const uint32_t version : {11u, 10u, 9u, 8u, 7u, 6u}) {
+    for (const uint32_t version : {12u, 11u, 10u, 9u, 8u, 7u, 6u}) {
         stale = stale_render_artifact(stale, version + 1, version);
         refused(stale);
     }

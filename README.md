@@ -195,6 +195,7 @@ python3 tooling/metal/test-metal-host.py
 
 ```sh
 DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test
+DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --render-test
 ```
 
 ## 仓库目录

@@ -195,6 +195,7 @@ bundle command nor CI runs them:
 
 ```sh
 DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test
+DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --render-test
 ```
 
 ## Repository map
