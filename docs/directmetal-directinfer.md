@@ -29,6 +29,7 @@ sudo piano-update install --pack directinfer --from ./packs --manifest-sha256 "$
 
 Add `--dry-run` to verify only. The updater checks the running A830 user-client ABI via `MetalPluginName` or the PianoAne
 control ABI via `machdep.piano_ane_state`. A mismatch stops the install. A matching pack updates only its userland files,
-without a maintenance boot, ESP, kernel or trust-cache write. Use builds already trusted by the running system for platform
-processes. Reopen applications or restart affected services to load changed code. The pack stays with this userland stage
-across boots. A full OS update installs its own stage, after which compatible packs can be applied again.
+without a maintenance boot, ESP, kernel or trust-cache write. The desktop loads only a driver whose CDHashes are in the trust
+cache read at boot, which a full OS update writes. UniXNU-piano `v1.3.1` and older do not check that: do not put in a driver of
+another version there, the desktop is gone after the next restart. `v1.3.2` and newer refuse such a pack with nothing changed.
+Restart the tablet after an install. The pack stays with this userland stage across boots; a full OS update brings its own.

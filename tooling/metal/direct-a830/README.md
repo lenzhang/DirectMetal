@@ -199,7 +199,7 @@ run, updates `isam_prefix_words[slot]` for the zero-offset fallback and
 preserves masked results. Runs with holes, intervening branches,
 non-monotone guards, differing per-site predicates, mismatched bases or
 windows that straddle the proven limit stay scalar. `DirectShaderCache`
-uses `format_version` 18 to invalidate older entries (14 is the line
+uses `format_version` 19 to invalidate older entries (14 is the line
 with slotted argument handles and without tessellation); 12, 13, 15, 16 and 17
 are the values of parallel branches with other entry layouts.
 
