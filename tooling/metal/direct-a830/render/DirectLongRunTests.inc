@@ -255,11 +255,12 @@ void index_snapshot_idle()
 {
     Fixture f;
     auto pool = std::make_shared<IndexSnapshotPool>(16 * 1024 * 1024, true);
+    unsigned allocated = 0;
     const auto arena = [&] {
         auto out = std::make_shared<IndexSnapshots>(pool);
         const std::array<uint16_t, 3> source{0, 1, 2};
         out->copy(std::as_bytes(std::span(source)), vfd::IndexType::UInt16, 0,
-                  [&](size_t size) { return f.engine.allocate(size); });
+                  [&](size_t size) { ++allocated; return f.engine.allocate(size); });
         return out;
     };
     const auto live = [&] { return f.transport->stats().live_bos; };
@@ -282,9 +283,24 @@ void index_snapshot_idle()
             arena();
         require(live() == start + 1, "steady command buffers keep the one block they use (" +
                 std::to_string(live() - start) + " left)");
-        require(falls_to(start), "an idle pool keeps none");
+        // A client that draws less often than the period takes the same block each time.
+        const auto before = allocated;
+        for (unsigned draw = 0; draw < 3; ++draw) {
+            std::this_thread::sleep_for(2 * 250ms);
+            arena();
+        }
+        require(live() == start + 1 && allocated == before, "a slow client's block stays (" +
+                std::to_string(allocated - before) + " allocated again)");
+        std::vector<std::shared_ptr<IndexSnapshots>> several;
+        for (unsigned i = 0; i < 8; ++i)
+            several.push_back(arena());
+        several.clear();
+        require(falls_to(start + 1), "an idle pool keeps one");
     }
-    arena();
+    // The timer is armed.
+    {
+        const auto one = arena(), two = arena();
+    }
     pool.reset();
     require(falls_to(start), "the pool may end before its timer");
 }

@@ -14,8 +14,9 @@
 
 namespace piano::a830::render {
 
-// Blocks go back to the pool when their command buffer retires. The pool keeps an idle block for idle_period: every command
-// buffer that waits for the GPU holds a block, so a backlog leaves more of them than the load after it needs.
+// Blocks go back to the pool when their command buffer retires. Every command buffer that waits for the GPU holds a block, so a
+// backlog leaves more of them than the load after it needs: the pool frees those idle for idle_period, but not the last one,
+// which a client that draws once a second takes each time.
 class IndexSnapshotPool : public std::enable_shared_from_this<IndexSnapshotPool> {
 public:
     static constexpr size_t min_block = 64 * 1024;
@@ -82,7 +83,7 @@ public:
                 else
                     spill_bytes = std::min(max_block, spill_bytes + std::min(max_block, size_t(block.buffer.size())));
             }
-            if (!idle_.empty() && !expiry_armed_)
+            if (idle_.size() > 1 && !expiry_armed_)
                 arm_expiry_locked(idle_.front().since + idle_period - now);
         }
         // Release spill BOs together. Bound deferred memory and release
@@ -137,7 +138,7 @@ private:
             RenderBuffer victim;
             std::lock_guard lock(mutex_);
             expiry_armed_ = false;
-            if (idle_.empty())
+            if (idle_.size() <= 1)
                 return;
             const auto left = idle_.front().since + idle_period - Clock::now();
             if (left > Clock::duration::zero())
