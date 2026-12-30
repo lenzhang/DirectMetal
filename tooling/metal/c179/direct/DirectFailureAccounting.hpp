@@ -27,6 +27,7 @@ enum class FailureReason : uint32_t {
     device_open_failed,
     counter_range_invalid,
     texture_span_invalid,
+    draw_refused,
     count,
 };
 
@@ -59,6 +60,11 @@ void classify_variant_failure(const char *what, char *out, size_t cap) noexcept;
 // the first event per key. The first of each reason uses FAULT. The
 // rate-limited process summary includes events beyond the key limit.
 void record_failure(FailureReason reason, const char *detail) noexcept;
+// A fixed name for what a refusal's message says ("index_buffer", "pass_format"); for a message without one, "other_"
+// and a hash of its text without its numbers and names, in letters. It never has any of the message in it.
+void refusal_name(const char* what, char* out, size_t cap) noexcept;
+// Draws left out of a command buffer that ran: "op=<op> cause=<refusal_name> draws=<n>".
+void record_draw_refusal(const char* op, const char* what, uint64_t draws) noexcept;
 // The missing-selector logger owns diagnostics for forwarded invocations.
 void count_forwarded_selector() noexcept;
 void maybe_log_failure_summary() noexcept;

@@ -109,6 +109,8 @@ struct DirectRenderLink {
 
 static void checkedRender(int status)
 {
+    if (status == PIANO_RENDER_INVALID)
+        throw std::invalid_argument(piano_render_last_error());
     if (status != PIANO_RENDER_OK)
         throw std::runtime_error(piano_render_last_error());
 }

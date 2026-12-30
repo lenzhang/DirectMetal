@@ -2721,12 +2721,13 @@ void commitAndWaitUntilSubmittedCase(id<MTLDevice> device)
     }, "failed command did not retire");
     require(!failedSubmitted && failing.status == MTLCommandBufferStatusError,
             "commitAndWaitUntilSubmitted did not return NO for a failed command buffer");
-    // Draw validation happens on the worker, after markScheduled.
+    // The replay's validation happens on the worker, after markScheduled. (A refused draw loses itself only.)
     auto refused = [queue commandBuffer];
     auto draw = [refused renderCommandEncoderWithDescriptor:pass];
-    [draw drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [draw memoryBarrierWithScope:MTLBarrierScope(1ull << 40) afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageFragment];
     [draw endEncoding];
-    require(draw && !refused.error, "missing pipeline must reach deferred render validation");
+    require(draw && !refused.error, "an invalid barrier must reach deferred render validation");
     boundedWait(^{
         submitted = submitToFIFO(refused);
         [refused waitUntilCompleted];

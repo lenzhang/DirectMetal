@@ -786,6 +786,8 @@ static void directSubmitRenderPass(piano_render_encoder* pass, DirectPassEnd why
     checkedRender(piano_render_end(gDirectDeviceState->backend->render, pass, &raw));
     DrawList commands(raw, piano_render_commands_destroy);
     const auto& encoded = render::unwrap(commands.get());
+    if (encoded.refused_draws())
+        piano::direct::record_draw_refusal("encode", encoded.refusal().c_str(), encoded.refused_draws());
     gDirectPassEnds[unsigned(why)].fetch_add(1, std::memory_order_relaxed);
     if (auto* stats = render::RenderResidencyScope::worker_stats()) {
         stats->record(encoded);
@@ -878,7 +880,7 @@ struct DirectRenderDiagState {
 // (DirectCommandArena.hpp), in call order, replayed by the encoder's render task. An entry names
 // its objects unretained; the arena holds each one until the buffer retires.
 enum class DirectRenderOp : uint8_t {
-    State, StrideRefused, Visibility, MemoryBarrier, Draw, DrawIndexed, DrawIndirect, DrawPatches, Indexed, Resources,
+    State, Visibility, MemoryBarrier, Draw, DrawIndexed, DrawIndirect, DrawPatches, Indexed, Resources,
     Execute, DrawRecorded, Tile,
 };
 struct DirectRenderEntry {
@@ -1402,15 +1404,23 @@ static void directAmplified(piano_render_encoder* encoder, const DirectRenderDia
             checkedRender(piano_render_set_scissor(encoder, rect.x, rect.y, rect.width, rect.height));
         }
     };
-    for (NSUInteger a = 0; a < amplification.count; ++a) {
-        place(amplification.mappings[a].viewportArrayIndexOffset);
-        checkedRender(piano_render_set_pipeline(encoder, [pipeline pipelineForAmplificationCount:amplification.count]));
-        checkedRender(piano_render_set_amplification(encoder, u32(a), u32(amplification.mappings[a].renderTargetArrayIndexOffset)));
-        checkedRender(draw());
+    const auto restore = [&] {
+        place(0);
+        checkedRender(piano_render_set_pipeline(encoder, pipeline->pipeline.get()));
+        checkedRender(piano_render_set_amplification(encoder, 0, 0));
+    };
+    try {
+        for (NSUInteger a = 0; a < amplification.count; ++a) {
+            place(amplification.mappings[a].viewportArrayIndexOffset);
+            checkedRender(piano_render_set_pipeline(encoder, [pipeline pipelineForAmplificationCount:amplification.count]));
+            checkedRender(piano_render_set_amplification(encoder, u32(a), u32(amplification.mappings[a].renderTargetArrayIndexOffset)));
+            checkedRender(draw());
+        }
+    } catch (...) {
+        restore();   // The next draw is an ordinary one, also behind a refused one.
+        throw;
     }
-    place(0);
-    checkedRender(piano_render_set_pipeline(encoder, pipeline->pipeline.get()));
-    checkedRender(piano_render_set_amplification(encoder, 0, 0));
+    restore();
 }
 static void directDraw(piano_render_encoder* encoder, const piano_render_draw_desc* draw,
                        const DirectRenderDiagState& diag, const DirectAmplification& amplification,
@@ -1443,23 +1453,21 @@ static void directCheckAmplification(NAMDirectRenderPipeline* pipeline, const Di
     }
     if (_recordId && !_recordMute && owned)
         directRecordOp(_recordId, stage == PIANO_RENDER_VERTEX ? "vb" : "fb", {directRecValue(index), directRecObject(owned), directRecValue(offset)});
-    auto* arena = [self recordArena];
-    if (!arena)
+    if (![self recordArena])
         return;
     DirectBufferEntry entry{owned, offset, 0, uint8_t(stage), uint8_t(index)};
     const bool stride = stage == PIANO_RENDER_VERTEX && strideArgument != MTLAttributeStrideStatic;
-    if (stride && strideArgument < PIANO_RENDER_VERTEX_STRIDE_DYNAMIC)
-        entry.strideAndOne = uint32_t(strideArgument) + 1;
+    // A stride no register holds loses the draws that use it (the backend refuses it), not their command buffer.
+    if (stride)
+        entry.strideAndOne = uint32_t(std::min<NSUInteger>(strideArgument, PIANO_RENDER_VERTEX_STRIDE_DYNAMIC - 1)) + 1;
     const size_t place = stage * native::buffer_slots + index;
     const auto& bound = _state.buffers.now[place];
-    // A view past the buffer's end or a stride no register holds fails the command buffer at its place in the replay,
-    // whether or not a draw uses it.
+    // Nothing is left of a buffer behind its end: a shader or a vertex fetch reads 0 there (directReplayBuffer).
     const bool inside = !owned || offset < owned->_length;
-    const bool refused = !inside || (stride && !entry.strideAndOne);
     _state.uncounted |= uint8_t(1u << stage);
     if (owned && owned == bound.buffer && offset == bound.offset && inside && !_commandBuffer->_heapTracked) {
         ++_commandBuffer->_coveredRangeUpdates;   // by the call that bound it
-        if (entry == bound && !refused)
+        if (entry == bound)
             return;
     } else if (owned && inside) {
         // Graphics shader write masks are only resolved on the worker: a bound buffer counts as written.
@@ -1469,11 +1477,6 @@ static void directCheckAmplification(NAMDirectRenderPipeline* pipeline, const Di
     }
     _state.buffers.set(place, entry);
     _state.touched |= DirectBindingState;
-    if (refused) {
-        [self recordState];
-        if (inside)
-            [self append:arena->make<DirectRenderEntry>(DirectRenderOp::StrideRefused)];
-    }
 }
 - (void)setBuffer:(__unsafe_unretained id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index
             stage:(unsigned)stage
@@ -2100,6 +2103,13 @@ static DirectScissorEntry directScissor(const MTLScissorRect& rect)
     [self drawPrimitives:p vertexStart:s vertexCount:n instanceCount:1 baseInstance:0];
 }
 
+// What a draw of `count` indices can read of them. Metal has no error for a draw that names more than its index buffer
+// holds: MAX_INDICES bounds the DMA, and an index past it reads 0 (Turnip's tu_CmdBindIndexBuffer2KHR).
+static size_t directIndexBytes(__unsafe_unretained NAMDirectBuffer* source, size_t offset, size_t count, size_t element)
+{
+    return offset < source->_length ? std::min(count, (source->_length - offset) / element) * element : 0;
+}
+
 // Buffers may be views of an imported allocation. The Metal offset can be
 // aligned while the resulting IOVA is unsuitable for the index DMA.
 static bool directIndexRange(uint64_t base, size_t offset, size_t length, uint32_t element)
@@ -2126,14 +2136,13 @@ static bool directIndexBaseVertexFits(NSInteger base)
     if (count && instances && !_ended && [indices isKindOfClass:NAMDirectBuffer.class]) {
         __unsafe_unretained NAMDirectBuffer* source = (NAMDirectBuffer*)indices;
         const size_t element = type == MTLIndexTypeUInt16 ? 2 : 4;
-        if (!(offset % element) && offset <= source->_length && count <= (source->_length - offset) / element) {
-            const size_t bytes = count * element;
+        if (const size_t bytes = directIndexBytes(source, offset, count, element)) {
             const auto range = directBufferRange(source).region(offset, bytes);
             [self hold:source range:range from:offset rest:false write:false];
             const bool direct = directIndexRange(range.gpu, offset, bytes, uint32_t(element));
             if (!direct)
                 _recordedIndexBytes = render::IndexSnapshots::add_hint(_recordedIndexBytes, bytes);
-            if (direct && _amplification.ordinary() && source->_device == _device &&
+            if (direct && bytes / element == count && _amplification.ordinary() && source->_device == _device &&
                 type <= MTLIndexTypeUInt32 && primitive <= MTLPrimitiveTypeTriangleStrip &&
                 directIndexBaseVertexFits(baseVertex) && count <= UINT32_MAX &&
                 instances <= UINT32_MAX && baseInstance <= UINT32_MAX) {
@@ -2199,6 +2208,10 @@ static bool directIndexBaseVertexFits(NSInteger base)
         const auto range = [(NAMDirectBuffer*)indices directRange].region(offset, indices.length - offset);
         [self.commandBuffer trackRange:range write:false];
         readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);
+        const size_t element = type == MTLIndexTypeUInt16 ? 2 : 4;
+        if (const size_t bytes = directIndexBytes((NAMDirectBuffer*)indices, offset, SIZE_MAX, element);
+            bytes && !directIndexRange(range.gpu, offset, bytes, uint32_t(element)))
+            _recordedIndexBytes = render::IndexSnapshots::add_hint(_recordedIndexBytes, bytes);
     }
     if ([indirect isKindOfClass:NAMDirectBuffer.class] && argsOffset <= indirect.length &&
         recordBytes <= indirect.length - argsOffset) {
@@ -2564,89 +2577,70 @@ static void directReplayTexture(piano_render_encoder* encoder, NAMDirectTexture*
     checkedRender(piano_render_set_texture(encoder, stage, u32(index), owned ? &desc : nullptr));
 }
 
+// Indices whose address the command processor cannot fetch, in a copy it can. Metal documents a multiple of the index size
+// for their offset, and draws without it too.
+static render::BufferView directIndexSnapshot(NAMDirectBuffer* source, const render::BufferView& view, native::vfd::IndexType type)
+{
+    // It can be staged only from a valid CPU view. Order this rare CPU reader after any earlier GPU writer.
+    auto* arena = directRenderRepackBatch->snapshots;
+    const auto cpu = view.buffer.contents();
+    if (!arena || view.offset > cpu.size() || view.length > cpu.size() - view.offset)
+        throw std::invalid_argument("Direct indexed draw has neither a DMA nor a CPU-readable range");
+    auto& renderEngine = render::unwrap(gDirectDeviceState->backend->render);
+    directQueueRender([&](render::DirectRenderEngine& renderer) {
+        renderer.drain_if_written(render::unwrap(source->backing.get()));
+    });
+    const auto snapshot = arena->copy(
+        cpu.subspan(view.offset, view.length), type, directRenderRepackBatch->indexBytes, [&](size_t size) {
+            auto buffer = renderEngine.allocate(size);
+            if (gDirectDeviceState->statsEnabled)
+                ++gDirectDeviceState->metalAllocations;
+            return buffer;
+        });
+    if (auto* stats = render::RenderResidencyScope::worker_stats()) {
+        if (const auto base = view.buffer.gpu_address(); base && native::vfd::valid_gpu_range(base + view.offset, view.length, 1))
+            ++stats->unaligned_index_snapshots;
+        else
+            ++stats->unmappable_index_snapshots;
+    }
+    return snapshot.view;
+}
+
 static void directReplayDrawIndexed(piano_render_encoder* e, const DirectDrawIndexedEntry& entry, DirectRenderDiagState& diag)
 {
-    const NSUInteger count = entry.count, instances = entry.instances, offset = entry.offset;
-    const NSUInteger baseInstance = entry.baseInstance;
-    const NSInteger baseVertex = entry.baseVertex;
-    const MTLPrimitiveType primitive = entry.primitive;
-    const MTLIndexType type = entry.type;
-    const bool primitiveRestart = entry.primitiveRestart, provokingVertexLast = entry.provokingVertexLast;
-    const DirectAmplification& amplification = entry.amplification ? *entry.amplification : kDirectNoAmplification;
-    id<MTLBuffer> indices = entry.indices;
-    id<MTLDevice> device = entry.device;
-    if (!count || !instances)
+    if (!entry.count || !entry.instances)
         return;
     if (!diag.pipeline) {
         diag.opName = "drawIndexedPrimitives";
         throw std::invalid_argument("render draw issued without a bound pipeline");
     }
     diag.opName = "renderDraw";
+    const DirectAmplification& amplification = entry.amplification ? *entry.amplification : kDirectNoAmplification;
     directCheckAmplification(diag.pipeline, amplification);
-    verifyObject((NAMDirectObject*)indices, [NAMDirectBuffer class], device);
-    auto* source = (NAMDirectBuffer*)indices;
-    if (!source || !directIndexBaseVertexFits(baseVertex) ||
-        (type != MTLIndexTypeUInt16 && type != MTLIndexTypeUInt32))
+    verifyObject((NAMDirectObject*)entry.indices, [NAMDirectBuffer class], entry.device);
+    auto* source = (NAMDirectBuffer*)entry.indices;
+    if (!source || !directIndexBaseVertexFits(entry.baseVertex) ||
+        (entry.type != MTLIndexTypeUInt16 && entry.type != MTLIndexTypeUInt32))
         throw std::invalid_argument("unsupported Direct indexed draw");
-    const size_t element = type == MTLIndexTypeUInt16 ? 2 : 4;
-    if (offset % element || offset > source.length || count > (source.length - offset) / element)
-        throw std::out_of_range("Direct indexed draw exceeds its index buffer");
+    const size_t element = entry.type == MTLIndexTypeUInt16 ? 2 : 4;
+    const auto indexType = element == 2 ? native::vfd::IndexType::UInt16 : native::vfd::IndexType::UInt32;
+    const piano_render_draw_desc draw{.primitive = u32(entry.primitive),
+        .index_type = uint32_t(indexType), .count = u32(entry.count), .instances = u32(entry.instances),
+        .base_vertex = uint32_t(entry.baseVertex), .base_instance = u32(entry.baseInstance),
+        .primitive_restart = entry.primitiveRestart, .provoking_vertex_last = entry.provokingVertexLast};
     // The CP reads the application's index buffer directly; VFD_VERTEX_BUFFER_SIZE bounds the vertex
     // fetches its indices name (DirectVfdPm4.cpp check_draw, W-136 V24), so no index scan is needed.
-    const size_t byteLength = count * element;
-    auto view = [source viewAt:offset length:byteLength];
-    const auto indexType = type == MTLIndexTypeUInt16 ? native::vfd::IndexType::UInt16 : native::vfd::IndexType::UInt32;
-    piano_render_draw_desc draw{.primitive = u32(primitive),
-        .index_type = uint32_t(indexType), .count = u32(count), .instances = u32(instances),
-        .base_vertex = uint32_t(baseVertex), .base_instance = u32(baseInstance),
-        .primitive_restart = primitiveRestart, .provoking_vertex_last = provokingVertexLast};
-    auto* stats = render::RenderResidencyScope::worker_stats();
-    const auto base = view.buffer.gpu_address();
-    if (directIndexRange(base, view.offset, view.length, uint32_t(element))) {
+    render::BufferView view;
+    if (const size_t bytes = directIndexBytes(source, entry.offset, entry.count, element)) {
+        view = [source viewAt:entry.offset length:bytes];
         // The read access joins the render manifest. Earlier GPU writes
         // are ordered by the existing ring dependency path.
-        directDraw(e, &draw, diag, amplification, &view);
-        if (stats)
+        if (!directIndexRange(view.buffer.gpu_address(), view.offset, view.length, uint32_t(element)))
+            view = directIndexSnapshot(source, view, indexType);
+        else if (auto* stats = render::RenderResidencyScope::worker_stats())
             ++stats->direct_index_draws;
-        return;
     }
-
-    // An unrepresentable GPU address can be staged only from a valid
-    // CPU view. Order this rare CPU reader after any earlier GPU writer.
-    auto* arena = directRenderRepackBatch->snapshots;
-    const auto cpu = view.buffer.contents();
-    if (!arena || view.offset > cpu.size() || view.length > cpu.size() - view.offset)
-        throw std::invalid_argument("Direct indexed draw has neither a DMA nor a CPU-readable range");
-    auto& renderEngine = render::unwrap(gDirectDeviceState->backend->render);
-    try {
-        renderEngine.drain_if_written(render::unwrap(source->backing.get()));
-    } catch (const std::system_error& error) {
-        const auto code = error.code().value();
-        if (code == kIOReturnTimeout || code == kIOReturnBusy)
-            gDirectDeviceState->renderFence.timeout();
-        if (renderEngine.lost())
-            directLoseDevice();
-        throw;
-    } catch (...) {
-        if (renderEngine.lost())
-            directLoseDevice();
-        throw;
-    }
-    const auto snapshot = arena->copy(
-        cpu.subspan(view.offset, view.length), indexType,
-        directRenderRepackBatch->indexBytes, [&](size_t size) {
-            auto buffer = renderEngine.allocate(size);
-            if (gDirectDeviceState->statsEnabled)
-                ++gDirectDeviceState->metalAllocations;
-            return buffer;
-        });
-    directDraw(e, &draw, diag, amplification, &snapshot.view);
-    if (stats) {
-        if (base && native::vfd::valid_gpu_range(base + offset, byteLength, 1))
-            ++stats->unaligned_index_snapshots;
-        else
-            ++stats->unmappable_index_snapshots;
-    }
+    directDraw(e, &draw, diag, amplification, &view);
 }
 
 static void directReplayDrawIndirect(piano_render_encoder* e, const DirectDrawIndirectEntry& entry, DirectRenderDiagState& diag)
@@ -2681,17 +2675,19 @@ static void directReplayDrawIndirect(piano_render_encoder* e, const DirectDrawIn
     const auto argumentsView = [arguments viewAt:argsOffset length:recordBytes];
     render::BufferView indexView;
     if (indexed) {
-        if (offset % element || offset > source.length || element > source.length - offset)
-            throw std::out_of_range("Direct indexed indirect draw exceeds its index buffer or is misaligned");
-        indexView = [source viewAt:offset length:0];
+        if (const size_t bytes = directIndexBytes(source, offset, SIZE_MAX, element)) {
+            indexView = [source viewAt:offset length:bytes];
+            if (!directIndexRange(indexView.buffer.gpu_address(), indexView.offset, indexView.length, uint32_t(element)))
+                indexView = directIndexSnapshot(source, indexView,
+                    element == 2 ? native::vfd::IndexType::UInt16 : native::vfd::IndexType::UInt32);
+        }
     }
     const piano_render_draw_desc draw{
         .primitive = u32(primitive),
         .index_type = u32(indexed ? (type == MTLIndexTypeUInt16 ? PIANO_RENDER_INDEX_UINT16 : PIANO_RENDER_INDEX_UINT32) : 0),
         .primitive_restart = primitiveRestart, .provoking_vertex_last = provokingVertexLast,
-        .indices = {indexed ? source->backing.get() : nullptr, indexView.offset, indexView.length},
         .indirect = {arguments->backing.get(), argumentsView.offset, argumentsView.length}};
-    directDraw(e, &draw, diag, amplification);
+    directDraw(e, &draw, diag, amplification, &indexView);
 }
 
 static void directReplayDrawPatches(piano_render_encoder* e, const DirectDrawPatchesEntry& entry, DirectRenderDiagState& diag)
@@ -2745,15 +2741,30 @@ static void directReplayDrawPatches(piano_render_encoder* e, const DirectDrawPat
 static void directReplayBuffer(piano_render_encoder* encoder, const DirectBufferEntry& bound)
 {
     piano_render_view view{};
-    if (__unsafe_unretained NAMDirectBuffer* owned = bound.buffer) {
-        if (bound.offset >= owned->_length)
-            throw std::out_of_range("Direct buffer view exceeds its Metal resource");
+    // Behind the buffer's end there is nothing, as without a buffer: Turnip clamps the range the same way.
+    if (__unsafe_unretained NAMDirectBuffer* owned = bound.buffer; owned && bound.offset < owned->_length)
         view = {owned->backing.get(), bound.offset, owned->_length - bound.offset};
-    }
     static_assert(uint32_t(0) - 1 == PIANO_RENDER_VERTEX_STRIDE_DYNAMIC);
     checkedRender(bound.stage == PIANO_RENDER_VERTEX
         ? piano_render_set_vertex_buffer(encoder, bound.index, view, bound.strideAndOne - 1)
         : piano_render_set_buffer(encoder, bound.stage, bound.index, view));
+}
+
+// Runs the replay of one call. A call Direct can make nothing of loses itself, as Metal and Turnip have no error for it: a
+// draw is not drawn (as DirectRenderEngine::encode_pass does with one it cannot encode), and the command buffer goes on.
+// Whatever fails for another reason (memory, the queue) still fails the command buffer. True if the call was replayed.
+template <class Call>
+static bool directContained(const DirectRenderDiagState& diag, Call&& call)
+{
+    try {
+        call();
+        return true;
+    } catch (const std::invalid_argument& error) {
+        piano::direct::record_draw_refusal(diag.opName, error.what(), 1);
+    } catch (const std::out_of_range& error) {
+        piano::direct::record_draw_refusal(diag.opName, error.what(), 1);
+    }
+    return false;
 }
 
 static void directReplayState(const DirectStateEntry& state, piano_render_encoder* encoder, DirectRenderDiagState& diag)
@@ -2766,11 +2777,11 @@ static void directReplayState(const DirectStateEntry& state, piano_render_encode
     }
     if (state.kinds & DirectRasterizerState) {
         diag.rasterizer = items.take<DirectRasterizerEntry>();
-        checkedRender(piano_render_set_rasterizer(encoder, &diag.rasterizer->value));
+        directContained(diag, [&] { checkedRender(piano_render_set_rasterizer(encoder, &diag.rasterizer->value)); });
     }
     if (state.kinds & DirectDepthStencilState) {
         diag.depthStencil = items.take<DirectDepthStencilEntry>();
-        checkedRender(piano_render_set_depth_stencil(encoder, &diag.depthStencil->value));
+        directContained(diag, [&] { checkedRender(piano_render_set_depth_stencil(encoder, &diag.depthStencil->value)); });
     }
     if (state.kinds & DirectBlendColorState) {
         const auto color = std::bit_cast<std::array<float, 4>>(items.take<DirectBlendColorEntry>()->color);
@@ -2785,27 +2796,34 @@ static void directReplayState(const DirectStateEntry& state, piano_render_encode
         directReplayBuffer(encoder, bound);
     }
     for (const auto& bound : std::span(items.take<DirectTextureEntry>(state.textures), state.textures))
-        directReplayTexture(encoder, bound.texture, bound.stage, bound.index, bound.writable);
+        if (!directContained(diag, [&] {
+                directReplayTexture(encoder, bound.texture, bound.stage, bound.index, bound.writable);
+            }))
+            directReplayTexture(encoder, nil, bound.stage, bound.index, false);
     for (const auto& bound : std::span(items.take<DirectSamplerEntry>(state.samplers), state.samplers)) {
-        piano_render_sampler_desc sampler{};
-        if (bound.descriptor)
-            sampler = samplerState(bound.descriptor, std::bit_cast<float>(bound.clamps[0]), std::bit_cast<float>(bound.clamps[1]));
-        checkedRender(piano_render_set_sampler(encoder, bound.stage, bound.index, bound.descriptor ? &sampler : nullptr));
+        if (!bound.descriptor || !directContained(diag, [&] {
+                const auto sampler = samplerState(bound.descriptor, std::bit_cast<float>(bound.clamps[0]),
+                                                  std::bit_cast<float>(bound.clamps[1]));
+                checkedRender(piano_render_set_sampler(encoder, bound.stage, bound.index, &sampler));
+            }))
+            checkedRender(piano_render_set_sampler(encoder, bound.stage, bound.index, nullptr));
     }
     const bool others = diag.viewports.size() > 1;
     if (state.viewports) {
         diag.viewports = {items.take<MTLViewport>(state.viewports), state.viewports};
         const auto& view = diag.viewports[0];
-        checkedRender(piano_render_set_viewport(encoder, view.originX, view.originY, view.width, view.height,
-                                                view.znear, view.zfar));
+        directContained(diag, [&] {
+            checkedRender(piano_render_set_viewport(encoder, view.originX, view.originY, view.width, view.height,
+                                                    view.znear, view.zfar));
+        });
     }
     if (state.scissors) {
         diag.scissors = {items.take<DirectScissorEntry>(state.scissors), state.scissors};
         const auto& rect = diag.scissors[0];
-        checkedRender(piano_render_set_scissor(encoder, rect.x, rect.y, rect.width, rect.height));
+        directContained(diag, [&] { checkedRender(piano_render_set_scissor(encoder, rect.x, rect.y, rect.width, rect.height)); });
     }
     if ((state.viewports && others) || ((state.viewports || state.scissors) && diag.viewports.size() > 1))
-        directSetOtherViewports(encoder, diag);
+        directContained(diag, [&] { directSetOtherViewports(encoder, diag); });
 }
 
 // The indexed draws from `entry` on with nothing between them, at most 64 at once. Returns the last one.
@@ -2852,8 +2870,6 @@ static void directReplayRender(const DirectRenderEntry* entry, piano_render_enco
         case DirectRenderOp::State:
             directReplayState(*static_cast<const DirectStateEntry*>(entry), encoder, diag);
             break;
-        case DirectRenderOp::StrideRefused:
-            throw std::out_of_range("Metal vertex buffer stride exceeds the native field");
         case DirectRenderOp::Visibility: {
             const auto& e = *static_cast<const DirectVisibilityEntry*>(entry);
             checkedRender(piano_render_set_visibility_result_mode(encoder, e.mode, e.offset));
@@ -2864,10 +2880,10 @@ static void directReplayRender(const DirectRenderEntry* entry, piano_render_enco
             checkedRender(piano_render_memory_barrier(encoder, u32(e.scope), u32(e.after), u32(e.before)));
             break;
         }
-        case DirectRenderOp::Draw: {
+        case DirectRenderOp::Draw: directContained(diag, [&] {
             const auto& e = *static_cast<const DirectDrawEntry*>(entry);
             if (!e.count || !e.instances)
-                break;
+                return;
             if (!diag.pipeline) {
                 diag.opName = "drawPrimitives";
                 throw std::invalid_argument("render draw issued without a bound pipeline");
@@ -2880,19 +2896,25 @@ static void directReplayRender(const DirectRenderEntry* entry, piano_render_enco
                                                .base_instance = u32(e.baseInstance),
                                                .provoking_vertex_last = e.provokingVertexLast};
             directDraw(encoder, &draw, diag, amplification);
+        });
             break;
-        }
         case DirectRenderOp::DrawIndexed:
-            directReplayDrawIndexed(encoder, *static_cast<const DirectDrawIndexedEntry*>(entry), diag);
+            directContained(diag, [&] {
+                directReplayDrawIndexed(encoder, *static_cast<const DirectDrawIndexedEntry*>(entry), diag);
+            });
             break;
         case DirectRenderOp::DrawIndirect:
-            directReplayDrawIndirect(encoder, *static_cast<const DirectDrawIndirectEntry*>(entry), diag);
+            directContained(diag, [&] {
+                directReplayDrawIndirect(encoder, *static_cast<const DirectDrawIndirectEntry*>(entry), diag);
+            });
             break;
         case DirectRenderOp::DrawPatches:
-            directReplayDrawPatches(encoder, *static_cast<const DirectDrawPatchesEntry*>(entry), diag);
+            directContained(diag, [&] {
+                directReplayDrawPatches(encoder, *static_cast<const DirectDrawPatchesEntry*>(entry), diag);
+            });
             break;
         case DirectRenderOp::Indexed:
-            entry = directReplayIndexed(entry, encoder, diag, run);
+            directContained(diag, [&] { entry = directReplayIndexed(entry, encoder, diag, run); });
             break;
         case DirectRenderOp::Resources:
             directReplayArgumentResources(encoder, static_cast<const DirectResourcesEntry*>(entry)->declared, diag);

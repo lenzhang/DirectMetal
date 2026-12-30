@@ -585,7 +585,7 @@ static void dm195(id<MTLDevice> device, char** argv)
         }
     }
 
-    // A refused draw fails its command buffer and reaches no hardware.
+    // A refused draw reaches no hardware, and its command buffer completes without it.
     const auto refused = [&](const char* what, id<MTLRenderPipelineState> pipeline, void (^draw)(id<MTLRenderCommandEncoder>)) {
         const size_t start = dm05Fixture::readTrace().size();
         @autoreleasepool {
@@ -598,7 +598,7 @@ static void dm195(id<MTLDevice> device, char** argv)
             [encoder endEncoding];
             [commands commit];
             [commands waitUntilCompleted];
-            require(commands.status == MTLCommandBufferStatusError && commands.error, what);
+            require(commands.status == MTLCommandBufferStatusCompleted && !commands.error, what);
         }
         require(draws(start).empty(), what);
     };

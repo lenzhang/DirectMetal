@@ -8,6 +8,7 @@
 #include <cstring>
 #include <os/lock.h>
 #include <os/log.h>
+#include <string_view>
 #include <time.h>
 
 namespace piano::direct {
@@ -33,6 +34,7 @@ constexpr const char *kReasonNames[kFailureReasonCount] = {
     "device_open_failed",
     "counter_range_invalid",
     "texture_span_invalid",
+    "draw_refused",
 };
 
 static_assert(sizeof(kReasonNames) / sizeof(kReasonNames[0]) == kFailureReasonCount);
@@ -268,6 +270,18 @@ static bool contains_word_ci(const char *haystack, const char *needle) noexcept
     return false;
 }
 
+// " refusal=<name>" for a failed command buffer whose detail has a message; empty for all else.
+const char* refusal_field(FailureReason reason, const char* detail, char* out, size_t cap) noexcept
+{
+    const char* message = field(detail, "detail");
+    out[0] = '\0';
+    if (reason == FailureReason::command_buffer_failed && message) {
+        const int n = std::snprintf(out, cap, " refusal=");
+        refusal_name(message, out + n, cap - size_t(n));
+    }
+    return out;
+}
+
 void emit_summary_if_due(uint64_t now_ns) noexcept
 {
     const uint64_t total = gAccounting.total_events.load(std::memory_order_acquire);
@@ -351,11 +365,13 @@ void emit_summary_if_due(uint64_t now_ns) noexcept
     }
     os_unfair_lock_unlock(&gAccounting.key_lock);
     for (size_t i = 0; i < lines; ++i) {
-        char counted_line[768];
-        std::snprintf(counted_line, sizeof(counted_line), "direct-failure counted reason=%s count=%llu new=%llu %s",
+        char counted_line[768], refusal[48];
+        std::snprintf(counted_line, sizeof(counted_line), "direct-failure counted reason=%s count=%llu new=%llu%s %s",
                       kReasonNames[static_cast<size_t>(FailureReason::command_buffer_failed)],
                       static_cast<unsigned long long>(counted[i].count),
-                      static_cast<unsigned long long>(counted[i].added), counted[i].text);
+                      static_cast<unsigned long long>(counted[i].added),
+                      refusal_field(FailureReason::command_buffer_failed, counted[i].text, refusal, sizeof(refusal)),
+                      counted[i].text);
         os_log_error(gFailureLog, "%{public}s", counted_line);
         std::fprintf(stderr, "%s\n", counted_line);
         if (auto *sink = gAccounting.sink_hook.load(std::memory_order_acquire))
@@ -486,6 +502,51 @@ void classify_variant_failure(const char *what, char *out, size_t cap) noexcept
     std::snprintf(out, cap, "class=%s feature=%s detail=%s", cls, feat, clean);
 }
 
+void refusal_name(const char* what, char* out, size_t cap) noexcept
+{
+    static constexpr struct { const char *text, *name; } kNames[] = {
+        {"without a bound pipeline", "no_pipeline"}, {"has no pipeline", "no_pipeline"},
+        {"Amplification", "amplification"}, {"differs from the pass", "pass_format"},
+        {"alias an active render attachment", "attachment_write"}, {"storage texture", "storage_texture"},
+        {"indirect draw", "indirect_arguments"}, {"indirect arguments", "indirect_arguments"},
+        {"index buffer", "index_buffer"}, {"index type", "index_buffer"}, {"indexed draw", "index_buffer"},
+        {"stride", "vertex_stride"}, {"vertex descriptor", "vertex_layout"}, {"attribute", "vertex_layout"},
+        {"vertex buffer", "vertex_buffer"}, {"32-bit field", "number_range"}, {"8-bit field", "number_range"},
+        {"Direct buffer view", "buffer_range"}, {"patch", "patch"}, {"fill mode", "fill_mode"}, {"scissor", "scissor"},
+        {"viewport", "viewport"}, {"stencil", "depth_stencil"}, {"depth", "depth_stencil"}, {"blend", "blend"},
+        {"isibility", "visibility"}, {"submission capacity", "capacity"}, {"blit", "copy"}, {"copy", "copy"},
+        {"fence", "fence"}, {"imed out", "timeout"}, {"timeout", "timeout"},
+    };
+    if (!cap)
+        return;
+    if (!what)
+        what = "";
+    // The names of the draw's functions follow the message.
+    const char* names = std::strstr(what, " (vs=");
+    const std::string_view text(what, names ? size_t(names - what) : std::strlen(what));
+    for (const auto& entry : kNames)
+        if (text.find(entry.text) != std::string_view::npos) {
+            std::snprintf(out, cap, "%s", entry.name);
+            return;
+        }
+    uint32_t hash = 2166136261u;
+    for (const char c : text)
+        if (!decimal(c))
+            hash = (hash ^ uint8_t(c)) * 16777619u;
+    char letters[9]{};
+    for (unsigned i = 0; i < 8; ++i)
+        letters[i] = char('a' + (hash >> (28 - 4 * i) & 15));
+    std::snprintf(out, cap, "other_%s", letters);
+}
+
+void record_draw_refusal(const char* op, const char* what, uint64_t draws) noexcept
+{
+    char name[32], detail[160];
+    refusal_name(what, name, sizeof(name));
+    std::snprintf(detail, sizeof(detail), "op=%.64s cause=%s draws=%llu", op ? op : "draw", name, (unsigned long long)draws);
+    record_failure(FailureReason::draw_refused, detail);
+}
+
 void record_failure(FailureReason reason, const char *detail) noexcept
 {
     const auto idx = static_cast<size_t>(reason);
@@ -503,10 +564,11 @@ void record_failure(FailureReason reason, const char *detail) noexcept
     const bool milestone = reason != FailureReason::command_buffer_failed &&
                            (key_count == 10 || key_count == 100 || key_count == 1000 || key_count == 10000);
     if (key_count == 1 || (milestone && reason != FailureReason::texture_span_invalid)) {
-        char line[1280];
-        std::snprintf(line, sizeof(line), "direct-failure %s reason=%s count=%llu%s%s",
+        char line[1280], refusal[48];
+        std::snprintf(line, sizeof(line), "direct-failure %s reason=%s count=%llu%s%s%s",
                       key_count == 1 ? "first" : "milestone", kReasonNames[idx],
-                      static_cast<unsigned long long>(key_count), clean[0] ? " " : "", clean);
+                      static_cast<unsigned long long>(key_count), refusal_field(reason, clean, refusal, sizeof(refusal)),
+                      clean[0] ? " " : "", clean);
         if (fault)
             os_log_fault(gFailureLog, "%{public}s", line);
         else

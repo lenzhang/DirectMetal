@@ -60,7 +60,9 @@ using piano::direct::format_failure_stats;
 using piano::direct::kFailureReasonCount;
 using piano::direct::kFailureSummaryIntervalNs;
 using piano::direct::maybe_log_failure_summary;
+using piano::direct::record_draw_refusal;
 using piano::direct::record_failure;
+using piano::direct::refusal_name;
 using piano::direct::reset_failure_accounting_for_tests;
 using piano::direct::set_failure_test_hooks;
 using piano::direct::total_failure_count;
@@ -311,6 +313,54 @@ void testCountedCommandBufferFailures()
     std::cout << "PASS counted command-buffer failure lines\n";
 }
 
+// Issue #25: a user's log must say which refusal lost a draw or a command buffer, and nothing about the application.
+void testRefusalNames()
+{
+    const auto name = [](const char* what) {
+        char out[32];
+        refusal_name(what, out, sizeof(out));
+        return std::string(out);
+    };
+    for (const auto& [what, expected] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"render draw issued without a bound pipeline", "no_pipeline"},
+             {"render pipeline color format differs from the pass (vs=secret_vs fs=secret_fs)", "pass_format"},
+             {"Direct indirect draw arguments exceed their buffer or are misaligned", "indirect_arguments"},
+             {"index buffer is not a range aligned to its index size below 2^48 (draw 3)", "index_buffer"},
+             {"vertex buffer 2 stride does not fit VFD_BINDING_STRIDE", "vertex_stride"},
+             {"graphics storage texture slot 3 is written but unbound", "storage_texture"},
+             {"triangle fill mode is not a Metal triangle fill mode", "fill_mode"},
+             {"PianoA830 render completion timed out", "timeout"}})
+        require(name(what) == expected, (name(what) + " for: " + what).c_str());
+    const auto unknown = name("something new happened at 12 (vs=secret_vs fs=secret_fs)");
+    require(unknown.size() == 14 && unknown.starts_with("other_") && unknown.find("secret") == std::string::npos,
+            "an unnamed refusal is a hash");
+    require(unknown == name("something new happened at 9876 (vs=other fs=none)") && unknown != name("something else happened"),
+            "the hash is the message's, without its numbers and names");
+    require(name(nullptr).starts_with("other_") && name("").starts_with("other_"), "a refusal without a message");
+
+    reset_failure_accounting_for_tests();
+    gLogCapture.clear();
+    set_failure_test_hooks(&testClockNowNs, &testLogSink);
+    for (unsigned i = 0; i < 5000; ++i)
+        record_draw_refusal("encode", "render pipeline color format differs from the pass (vs=secret_vs fs=secret_fs)", 7);
+    require(gLogCapture.events.size() == 4, "the first, tenth, hundredth and thousandth refusal of a kind log, no other");
+    requireContains(gLogCapture.events[0].message,
+                    "direct-failure first reason=draw_refused count=1 op=encode cause=pass_format draws=7", "a refused draw");
+    record_failure(FailureReason::command_buffer_failed, "op=renderDraw vs=a fs=b detail=Direct indexed draw has neither");
+    requireContains(gLogCapture.events.back().message, "count=1 refusal=index_buffer op=renderDraw", "a failed command buffer");
+    gLogCapture.fake_now_ns.fetch_add(10'000'000'000ULL);
+    record_draw_refusal("encode", "viewport width is negative", 1);
+    bool summary = false, counted = false;
+    for (const auto& event : gLogCapture.events) {
+        summary |= event.message.find("command_buffer_failed=1 draw_refused=5001") != std::string::npos;
+        counted |= event.message.starts_with("direct-failure counted reason=command_buffer_failed count=1 new=1 refusal=index_buffer");
+        require(event.message.find("secret") == std::string::npos, "a refusal's line has no name of the application's");
+    }
+    require(summary && counted, "the ten-second summary counts both");
+    set_failure_test_hooks(nullptr, nullptr);
+    std::cout << "PASS refusal names\n";
+}
+
 } // namespace
 
 #if defined(PIANO_TEST_FAILURE_KEYS_ONLY)
@@ -319,6 +369,7 @@ int main()
     try {
         testDistinctFailureKeys();
         testCountedCommandBufferFailures();
+        testRefusalNames();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << "\n";
@@ -1400,6 +1451,7 @@ int main(int argc, char **argv)
             testConcurrentCountersTSan();
             testDistinctFailureKeys();
             testCountedCommandBufferFailures();
+            testRefusalNames();
 
             // Verify PIANO_METAL_DIRECT_STATS=1 stderr line via spawned child.
             const std::string stderrOut = runChildCaptureStderr(
@@ -2727,6 +2779,7 @@ int main(int argc, char **argv)
             testRenderFailureDiagnostics(vectorAddAir);
             testDistinctFailureKeys();
             testCountedCommandBufferFailures();
+            testRefusalNames();
             testDispatchStatsCounters(vectorAddAir);
 
             const std::string stderrOut = runChildCaptureStderr(

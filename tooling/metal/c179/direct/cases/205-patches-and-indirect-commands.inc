@@ -203,10 +203,7 @@ static void dm205(id<MTLDevice> device, char** argv)
         [pass endEncoding];
         [commands commit];
         [commands waitUntilCompleted];
-        require(wrong ? commands.status == MTLCommandBufferStatusError &&
-                            [commands.error.localizedDescription containsString:@"draws patches only"]
-                      : commands.status == MTLCommandBufferStatusCompleted,
-                "dm205 an inherited patch pipeline fails its command buffer alone");
+        require(commands.status == MTLCommandBufferStatusCompleted, "dm205 a command of the wrong kind loses itself only");
     }
     std::puts("dm-205: patch draws around indirect commands, over a split and a depth resolve; no patch commands");
 }

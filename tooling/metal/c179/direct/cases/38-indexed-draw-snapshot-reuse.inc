@@ -114,7 +114,7 @@ static void dm38(id<MTLDevice> device, char** argv)
     require(afterBig.boMaps - beforeAfterBig.boMaps <= 5u * 4u,
             "dm38 large direct draw caused later BO churn");
 
-    // 5. An invalid index-buffer range still fails the command buffer.
+    // 5. A draw whose indices start at the end of their buffer reads zeros, and its command buffer completes.
     @autoreleasepool {
         auto cb = [queue commandBuffer];
         auto enc = [cb renderCommandEncoderWithDescriptor:makePass()];
@@ -127,7 +127,7 @@ static void dm38(id<MTLDevice> device, char** argv)
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "dm38 out-of-range indexed draw did not fail");
+        require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, "dm38 an out-of-range indexed draw failed its command buffer");
     }
     const auto beforeRecover = readStats();
     runIndexedBatch(2, kDrawsPerPass);

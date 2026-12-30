@@ -52,7 +52,9 @@ void encodeFailingPass(id<MTLCommandBuffer> cb, id<MTLTexture> target)
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto enc = [cb renderCommandEncoderWithDescriptor:pass];
     require(enc != nil, "dm43 failing render encoder");
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // A scope no register holds: the replay refuses it. (A refused draw would lose itself only.)
+    [enc memoryBarrierWithScope:MTLBarrierScope(1ull << 40) afterStages:MTLRenderStageFragment
+                   beforeStages:MTLRenderStageFragment];
     [enc endEncoding];
 }
 

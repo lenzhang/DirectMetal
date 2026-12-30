@@ -199,8 +199,9 @@ static void dm114(id<MTLDevice> device, char** argv)
                 "dm114 retired blit produced the complete private argument record");
     }
 
-    // Each malformed binding fails its command buffer before emitting a draw.
-    const auto refused = [&](const char* what, NSUInteger argsOffset, NSUInteger indexAt) {
+    // A record the command processor cannot fetch loses its draw and nothing else. Indices are read where they are, in
+    // a copy at an address it can fetch, or as zeros past the end of their buffer.
+    const auto malformed = [&](const char* what, NSUInteger argsOffset, NSUInteger indexAt, size_t drawn) {
         const Arguments record{3, 1, 0, 0, 0};
         auto arguments = [device newBufferWithBytes:&record length:sizeof(record) options:shared];
         const size_t t0 = dm05Fixture::readTrace().size();
@@ -214,14 +215,14 @@ static void dm114(id<MTLDevice> device, char** argv)
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            require(cb.status == MTLCommandBufferStatusError && cb.error, what);
+            require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, what);
         }
-        require(indirectPacketsSince(t0).empty(), "dm114 a refused indirect draw reached the hardware");
+        require(indirectPacketsSince(t0).size() == drawn, what);
     };
-    refused("dm114 an unaligned argument offset must fail the command buffer", 2, 0);
-    refused("dm114 a record past its buffer's end must fail the command buffer", sizeof(Arguments) - 4, 0);
-    refused("dm114 an unaligned index offset must fail the command buffer", 0, 1);
-    refused("dm114 an index binding past its buffer's end must fail the command buffer", 0, sizeof(indices16));
+    malformed("dm114 an unaligned argument offset loses its draw only", 2, 0, 0);
+    malformed("dm114 a record past its buffer's end loses its draw only", sizeof(Arguments) - 4, 0, 0);
+    malformed("dm114 an unaligned index offset draws", 0, 1, 1);
+    malformed("dm114 an index binding past its buffer's end draws", 0, sizeof(indices16), 1);
 
     // The encoder is whole again: the first record draws once more.
     {

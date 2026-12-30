@@ -160,12 +160,12 @@ static void dm39(id<MTLDevice> device, char** argv)
         auto bad = [cb renderCommandEncoderWithDescriptor:makePass(9)];
         [bad setRenderPipelineState:pipeline];
         [bad setVertexBuffer:vertex offset:0 atIndex:0];
-        [bad drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3
-                         indexType:MTLIndexTypeUInt16 indexBuffer:idx16 indexBufferOffset:idx16.length];
+        [bad memoryBarrierWithScope:MTLBarrierScope(1ull << 40) afterStages:MTLRenderStageFragment
+                       beforeStages:MTLRenderStageFragment];
         [bad endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "dm39 mid-pipeline invalid draw did not fail");
+        require(cb.status == MTLCommandBufferStatusError, "dm39 mid-pipeline invalid barrier did not fail");
     }
     const auto beforeRecover = readStats();
     @autoreleasepool {

@@ -23,8 +23,9 @@ void encodeFailingRenderPass(id<MTLCommandBuffer> cb, id<MTLTexture> target)
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-    // Missing render pipeline fails on worker during runTasksFrom:, before later tasks run.
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // A scope no register holds fails on the worker during runTasksFrom:, before later tasks run.
+    [enc memoryBarrierWithScope:MTLBarrierScope(1ull << 40) afterStages:MTLRenderStageFragment
+                   beforeStages:MTLRenderStageFragment];
     [enc endEncoding];
 }
 

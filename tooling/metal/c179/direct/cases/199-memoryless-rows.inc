@@ -184,15 +184,15 @@ static void dm199(id<MTLDevice> device, char** argv)
     }
     puts("dm-199: a memoryless texture of a heap takes no bytes and renders");
 
-    // Contents outside the pass do not exist: a shader read, a shader write and a blit into one fail the command
-    // buffer; a CPU read returns.
+    // Contents outside the pass do not exist: a shader read finds no texture and a shader write loses its draw, a blit
+    // into one fails the command buffer, a CPU read returns.
     {
         auto colour = memoryless(MTLPixelFormatBGRA8Unorm, 1, 1, target | read | write);
         for (NSString* fs in @[@"textured_fs", @"storage_write_fs"]) {
             auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             attach(pass.colorAttachments[0], backed(MTLPixelFormatBGRA8Unorm), MTLStoreActionStore);
-            require(run(pass, @[fs], @"mesh_vs", colour, nil).status == MTLCommandBufferStatusError,
-                    "dm199 a shader access to a memoryless texture fails its command buffer");
+            require(run(pass, @[fs], @"mesh_vs", colour, nil).status == MTLCommandBufferStatusCompleted,
+                    "dm199 a shader access to a memoryless texture failed its command buffer");
         }
         auto commands = [queue commandBuffer];
         auto blit = [commands blitCommandEncoder];

@@ -128,6 +128,7 @@ static void dm98(id<MTLDevice> device, char** argv)
     //    validation: "Vertex Amplification Count (2) must be between (inclusive) 1 and the maximum
     //    vertex amplification count specified in the pipeline state (1)").
     {
+        const auto before = readStats().draws;
         auto target = array(device);
         auto command = [queue commandBuffer];
         auto encoder = [command renderCommandEncoderWithDescriptor:pass(target)];
@@ -138,11 +139,8 @@ static void dm98(id<MTLDevice> device, char** argv)
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
-        require(command.error != nil &&
-                [command.error.localizedDescription containsString:
-                    @"Vertex Amplification Count (2) must be between (inclusive) 1 and the maximum vertex amplification count specified in the pipeline state (1)"],
-                ("dm98 a count above the pipeline's maximum is refused in Metal's words: got " +
-                 std::string(command.error.localizedDescription.UTF8String ?: "no error")).c_str());
+        require(command.status == MTLCommandBufferStatusCompleted && command.error == nil && readStats().draws == before,
+                "dm98 a count above the pipeline's maximum loses its draw, not its command buffer");
     }
     {
         auto target = array(device);
