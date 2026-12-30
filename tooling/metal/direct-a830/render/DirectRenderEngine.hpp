@@ -282,7 +282,8 @@ struct SamplePosition {
 inline constexpr uint32_t max_sample_positions = 8;
 // The largest sample count whose positions the A830 takes from GRAS_SC / RB_PROGRAMMABLE_MSAA_POS:
 // Turnip's sampleLocationSampleCounts are 2 and 4 (tu_device.cc sample_location_counts), and
-// -[MTLDevice maxCustomSamplePositions] answers it.
+// -[MTLDevice maxCustomSamplePositions] answers it. A pass of more samples draws at the standard ones.
+// a6xx.xml has room for more (four samples a register, POS_0..3 on A8XX): tests/sample-positions measures it.
 inline constexpr uint32_t max_custom_sample_positions = 4;
 
 // The fragment sizes of a pass with a rasterization rate map: a byte for each 8 by 8 pixels, the width's logarithm

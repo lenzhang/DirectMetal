@@ -2909,11 +2909,10 @@ constexpr std::array<SamplePosition, 4> standard_positions_4x{
 // rasterize at the same positions.
 void emit_sample_positions(a830::detail::WordStream& words, const RenderPass& pass)
 {
-    const bool enable = pass.samples > 1 && pass.sample_position_count != 0;
-    if (enable && pass.samples > max_custom_sample_positions)
-        // Hardware limit: Turnip takes custom locations for 2 and 4 samples only.
-        throw std::invalid_argument("custom sample positions on a pass of more than " +
-                                    std::to_string(max_custom_sample_positions) + " samples");
+    // Eight samples keep the standard positions whatever the pass asks for: that the registers take eight is not measured
+    // (tests/sample-positions). Apple's OpenGL renderer names positions on every MSAA pass, at eight samples the standard
+    // ones (measured, dm-257), so its picture is exact; another client's edges move by less than a pixel.
+    const bool enable = pass.samples > 1 && pass.samples <= max_custom_sample_positions && pass.sample_position_count != 0;
     const auto gras = GRAS_SC_MSAA_SAMPLE_POS_CNTL(A8XX, .location_enable = enable);
     const auto rb = A6XX_RB_MSAA_SAMPLE_POS_CNTL(.location_enable = enable);
     append_registers(words, gras.reg, std::array{uint32_t(gras.value)});

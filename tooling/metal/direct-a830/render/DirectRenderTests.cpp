@@ -5913,6 +5913,11 @@ void sample_positions(std::span<const uint8_t> library)
         // more positions than samples: the first two
         {"2x four positions", 2, Mode::Gmem, {{0.f, 0.f}, {0.5f, 0.5f}, {0.25f, 0.25f}, {0.75f, 0.75f}}, 0x00008800},
         {"4x default", 4, Mode::Gmem, {}, 0},
+        // Eight samples: the pass Apple's OpenGL renderer makes (its positions are the standard ones), and other
+        // positions. Both draw at the hardware's standard positions; no pass is refused for them.
+        {"8x standard", 8, Mode::Gmem, {{.5625f, .3125f}, {.4375f, .6875f}, {.8125f, .5625f}, {.3125f, .1875f},
+                                        {.1875f, .8125f}, {.0625f, .4375f}, {.6875f, .9375f}, {.9375f, .0625f}}, 0},
+        {"8x others", 8, Mode::Gmem, {{.5f, .5f}, {.5f, .5f}, {.5f, .5f}, {.5f, .5f}, {0, 0}, {0, 0}, {0, 0}, {0, 0}}, 0},
         // one sample: positions are for MSAA rendering (MTLRenderPass.h), the pixel centre stays. SYSMEM
         // serves single-sample passes only (an MSAA pass is GMEM-only, needs_gmem).
         {"1x positions", 1, Mode::Sysmem, {{0.0625f, 0.0625f}}, 0},
@@ -5962,9 +5967,6 @@ void sample_positions(std::span<const uint8_t> library)
         require(first.size() >= 2 && first[0].register_write && first[0].id == gras_cntl, name + ": control written first");
         f.submit(commands);
     }
-    // The engine refuses custom positions on a pass of more than four samples (Turnip's
-    // sampleLocationSampleCounts); today's planner builds no such pass (1, 2 and 4 samples), so
-    // that branch is reached once an 8x pass exists.
     // The C ABI carries at most eight positions.
     {
         piano_render_pass_desc desc;
