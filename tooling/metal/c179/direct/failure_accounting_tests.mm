@@ -2494,6 +2494,26 @@ static void testRenderFailureDiagnostics(NSData *vectorAddAir)
     };
     id<MTLCommandQueue> q = [device newCommandQueue];
     require(q != nil, "render diag: queue");
+    // A refused draw is left out of its pass and never silently: it is counted, and the first of its kind is logged by
+    // the refusal's fixed name, without the names of the application's functions.
+    const auto refusedDraw = [](uint64_t before, size_t events, const char* expected) {
+        require(failure_count(FailureReason::draw_refused) == before + 1, "render diag: a refused draw was not counted");
+        std::lock_guard lock(gLogCapture.mutex);
+        for (size_t i = events; i < gLogCapture.events.size(); ++i)
+            if (gLogCapture.events[i].reason == FailureReason::draw_refused) {
+                requireContains(gLogCapture.events[i].message, expected, "render diag: the refused draw's line");
+                require(gLogCapture.events[i].message.find("diag_fail") == std::string::npos, "render diag: a function's name");
+                return;
+            }
+        require(false, "render diag: a refused draw did not log");
+    };
+
+    // This transport takes no render job. A barrier no register holds ends the replay behind the draw, before a submission.
+    const auto stop = [](id<MTLRenderCommandEncoder> encoder) {
+        [encoder memoryBarrierWithScope:MTLBarrierScope(1ull << 40) afterStages:MTLRenderStageFragment
+                           beforeStages:MTLRenderStageFragment];
+        [encoder endEncoding];
+    };
 
     // 2. setRenderPipelineState:nil must emit direct-failure naming nil pipeline.
     {
@@ -2517,20 +2537,15 @@ static void testRenderFailureDiagnostics(NSData *vectorAddAir)
     // 3. drawPrimitives without a bound pipeline must never silently drop.
     {
         const size_t before = gLogCapture.events.size();
+        const uint64_t refusals = failure_count(FailureReason::draw_refused);
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makePass()];
         require(enc != nil, "render diag: encoder for unbound drawPrimitives");
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
+        stop(enc);
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "render diag: unbound drawPrimitives CB did not fail");
-        require(gLogCapture.events.size() == before + 1, "render diag: unbound drawPrimitives did not log");
-        const std::string &line = gLogCapture.events.back().message;
-        requireContains(line, "op=drawPrimitives", "render diag: unbound drawPrimitives op");
-        requireContains(line, "vs=none", "render diag: unbound drawPrimitives vs");
-        requireContains(line, "fs=none", "render diag: unbound drawPrimitives fs");
-        requireContains(line, "without a bound pipeline", "render diag: unbound drawPrimitives reason");
+        refusedDraw(refusals, before, "op=drawPrimitives cause=no_pipeline draws=1");
     }
 
     // 4. drawIndexedPrimitives without a bound pipeline must never silently drop.
@@ -2539,6 +2554,7 @@ static void testRenderFailureDiagnostics(NSData *vectorAddAir)
         id<MTLBuffer> ib = [device newBufferWithBytes:idx length:sizeof(idx) options:MTLResourceStorageModeShared];
         require(ib != nil, "render diag: index buffer");
         const size_t before = gLogCapture.events.size();
+        const uint64_t refusals = failure_count(FailureReason::draw_refused);
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makePass()];
         require(enc != nil, "render diag: encoder for unbound drawIndexedPrimitives");
@@ -2547,84 +2563,16 @@ static void testRenderFailureDiagnostics(NSData *vectorAddAir)
                          indexType:MTLIndexTypeUInt16
                        indexBuffer:ib
                  indexBufferOffset:0];
-        [enc endEncoding];
+        stop(enc);
         [cb commit];
         [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "render diag: unbound drawIndexed CB did not fail");
-        require(gLogCapture.events.size() == before + 1, "render diag: unbound drawIndexed did not log");
-        const std::string &line = gLogCapture.events.back().message;
-        requireContains(line, "op=drawIndexedPrimitives", "render diag: unbound drawIndexed op");
-        requireContains(line, "vs=none", "render diag: unbound drawIndexed vs");
-        requireContains(line, "fs=none", "render diag: unbound drawIndexed fs");
-        requireContains(line, "without a bound pipeline", "render diag: unbound drawIndexed reason");
+        refusedDraw(refusals, before, "op=drawIndexedPrimitives cause=no_pipeline draws=1");
     }
 
-    // 5. Real render pipeline failing at draw/encode time must log vs=, fs= and reason.
-    {
-        NSString *src =
-            @"#include <metal_stdlib>\n"
-             "using namespace metal;\n"
-             "vertex float4 vs_diag_fail(uint vid [[vertex_id]]) {\n"
-             "    const float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
-             "    return float4(p[vid % 3], 0.0, 1.0);\n"
-             "}\n"
-             "fragment float4 fs_diag_fail() { return float4(1, 0, 0, 1); }\n";
-        id<MTLLibrary> rlib = [device newLibraryWithSource:src options:nil error:&err];
-        require(rlib != nil, "render diag: compile tiny render MSL");
-        id<MTLFunction> vs = [rlib newFunctionWithName:@"vs_diag_fail"];
-        id<MTLFunction> fs = [rlib newFunctionWithName:@"fs_diag_fail"];
-        require(vs && fs, "render diag: vs/fs functions");
-
-        // Pipeline built for RGBA8Unorm drawn into BGRA8Unorm pass -> format mismatch at encode time.
-        auto *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = vs;
-        pd.fragmentFunction = fs;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        id<MTLRenderPipelineState> pso = [device newRenderPipelineStateWithDescriptor:pd error:&err];
-        require(pso != nil, "render diag: build VS+FS pipeline");
-
-        const size_t before = gLogCapture.events.size();
-        id<MTLCommandBuffer> cb = [q commandBuffer];
-        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:makePass()];
-        [enc setRenderPipelineState:pso];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        require(cb.status == MTLCommandBufferStatusError, "render diag: format mismatch CB did not fail");
-        require(gLogCapture.events.size() == before + 1, "render diag: format mismatch did not log");
-        const std::string &line = gLogCapture.events.back().message;
-        requireContains(line, "op=renderDraw", "render diag: renderDraw op");
-        requireContains(line, "vs=vs_diag_fail", "render diag: renderDraw vs name");
-        requireContains(line, "fs=fs_diag_fail", "render diag: renderDraw fs name");
-        requireContains(line, "color format differs from the pass", "render diag: renderDraw reason");
-
-        // Same check with a fragment-less pipeline (fs=none).
-        auto *fpd = [MTLRenderPipelineDescriptor new];
-        fpd.vertexFunction = vs;
-        fpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-        id<MTLRenderPipelineState> fpso = [device newRenderPipelineStateWithDescriptor:fpd error:&err];
-        require(fpso != nil, "render diag: build fragment-less pipeline");
-
-        const size_t beforeF = gLogCapture.events.size();
-        id<MTLCommandBuffer> fcb = [q commandBuffer];
-        id<MTLRenderCommandEncoder> fenc = [fcb renderCommandEncoderWithDescriptor:makePass()];
-        [fenc setRenderPipelineState:fpso];
-        [fenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-        [fenc endEncoding];
-        [fcb commit];
-        [fcb waitUntilCompleted];
-        require(fcb.status == MTLCommandBufferStatusError, "render diag: fragmentless mismatch CB did not fail");
-        require(gLogCapture.events.size() == beforeF + 1, "render diag: fragmentless mismatch did not log");
-        const std::string &fline = gLogCapture.events.back().message;
-        requireContains(fline, "op=renderDraw", "render diag: fragmentless renderDraw op");
-        requireContains(fline, "vs=vs_diag_fail", "render diag: fragmentless renderDraw vs name");
-        requireContains(fline, "fs=none", "render diag: fragmentless renderDraw fs=none");
-        requireContains(fline, "color format differs from the pass", "render diag: fragmentless renderDraw reason");
-    }
+    // A draw the engine refuses behind the replay (op=encode) needs a transport that takes its pass: case dm-256.
 
     set_failure_test_hooks(nullptr, nullptr);
-    std::cout << "PASS render failure diagnostics (pipeline, nil bind, unbound draws, encode-time draw errors)\n";
+    std::cout << "PASS render failure diagnostics (pipeline, nil bind, unbound draws)\n";
 }
 
 // Exact deltas of the barrier/isolate/replay/flush counters on the stats line:
