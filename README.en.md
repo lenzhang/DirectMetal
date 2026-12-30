@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-1769aa"></a>
+  <a href="VERSION"><img alt="v1.3.0" src="https://img.shields.io/badge/version-v1.3.0-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal takes Metal render and compute commands to the Adreno 830 without a 
 The same driver composites windows, renders browser content and runs MLX kernels. For a shader issue,
 start at the compiler service. For a bad frame, follow the command buffer through PM4 submission and scanout.
 
-**v1.2.0** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
+**v1.3.0** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
 Device measurements and host checks for individual paths are listed in the table below.
 
 - The **Direct runtime** emits Gen8 PM4 packets. The kernel switches among four hardware rings at submission boundaries. GMEM rendering replays state for each tile.
@@ -43,7 +43,7 @@ Device measurements and host checks for individual paths are listed in the table
 ## Quick start · Update the installed driver
 
 On the target system, use a pack-aware `piano-update` (as of `v1.0.0`, its POSIX `sh` installer handles `.tar.gz` natively with stock macOS tools — no Python 3.11+ or `zstd` required).
-Download `directmetal-1.2.0-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.2.0) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
+Download `directmetal-1.3.0-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.0) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
 The manifest is unsigned; verify the **manifest** digest against `SHA256SUMS`. Installation runs only if the dry run succeeds.
 
 ```sh

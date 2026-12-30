@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-1769aa"></a>
+  <a href="VERSION"><img alt="v1.3.0" src="https://img.shields.io/badge/version-v1.3.0-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 从窗口合成、浏览器绘图到 MLX 推理，这些工作负载共用同一套驱动。
 排查着色器问题可以从编译服务入手，排查画面异常则可以沿着命令缓冲区追踪 PM4 提交和最终显示输出。
 
-**v1.2.0** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
+**v1.3.0** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
 各路径的真机实测与主机验证范围见下文实测数据表。
 
 - **Direct 运行时**生成 Gen8 PM4 指令包。内核只在两次提交之间切换四条硬件环形队列，GMEM 渲染时为每个分块重放状态。
@@ -43,7 +43,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 ## 快速上手 · 热更新已安装的驱动
 
 目标系统需要支持增强包的 `piano-update`（自 `v1.0.0` 系列起内置纯 POSIX `sh` 解包，无需额外安装 Python 3.11+ 或 `zstd`）。
-从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.2.0) 下载 `directmetal-1.2.0-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
+从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.0) 下载 `directmetal-1.3.0-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
 清单未签名，请核对 `SHA256SUMS` 中**清单文件**的摘要。预检成功后，第三行才会执行安装。
 
 ```sh
