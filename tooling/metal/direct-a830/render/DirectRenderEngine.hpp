@@ -825,7 +825,9 @@ public:
     // writes an idle, uncompressed texture directly; otherwise it fills a transient staging plane
     // and queues a 2D-engine copy after the work already queued (no wait). An aliased backing
     // (Transfer::aliased) is written before returning, after waiting for that texture's jobs only.
-    // A readback waits only for the jobs that write the texture.
+    // A readback waits only for the jobs that write the texture, and copies without presentation_order: later GPU writers are
+    // the caller's to keep out. Command buffers run on one worker, which submits nothing during its own copy; for getBytes
+    // Metal has the application complete every write to the texture first.
     void transfer_texture(const tex::Transfer& transfer, const RenderBuffer& texture,
                           void* linear, bool upload);
     // A texture-to-texture copy of the same region size and format class, queued after the work

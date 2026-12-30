@@ -69,8 +69,38 @@ void queue_job(DirectRenderEngine& engine, const RenderBuffer& from, const Rende
     engine.submit_queued();
 }
 
+// ready() speaks of the jobs issued so far. A command buffer goes to the retirement executor after its submitted point
+// (submit_queued), and that waits for a job of it that any thread has in the kernel.
+void submitted_point_covers_kernel_call()
+{
+    auto io = std::make_shared<GateTransport>();
+    io->mock.set_deferred_retire(Device::max_inflight_jobs);
+    DirectRenderEngine engine(io, render_aperture);
+    const auto from = engine.allocate(4096), to = engine.allocate(4096);
+    const auto both = completion();
+    queue_job(engine, from, to, both);
+    require(io->mock.retire_oldest(), "the GPU ends the first pass");
+    engine.poll_completed();
+    require(both->ready(), "between two passes nothing is issued");
+    io->arm(NativeAdrenoMethodSubmitJob);
+    auto slow = std::async(std::launch::async, [&] { queue_job(engine, from, to, both); });
+    io->await_entry();
+    auto submitted = std::async(std::launch::async, [&] {
+        engine.submit_queued();
+        return both->ready();
+    });
+    const bool waits = submitted.wait_for(200ms) == std::future_status::timeout;
+    io->open();
+    slow.get();
+    require(!submitted.get() && waits, "the submitted point waits for the second pass, which is pending from there on");
+    require(io->mock.retire_oldest(), "the GPU ends the second pass");
+    engine.drain();
+    require(both->ready() && io->mock.violations().empty(), "both passes retire");
+}
+
 void retire_during_kernel_call()
 {
+    submitted_point_covers_kernel_call();
     for (const auto held : {NativeAdrenoMethodSubmitJob, NativeAdrenoMethodWaitFence})
         for (const bool discarded : {false, true}) {
             const std::string name = std::string(held == NativeAdrenoMethodSubmitJob ? "SubmitJob" : "WaitFence") +
