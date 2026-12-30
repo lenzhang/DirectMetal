@@ -469,7 +469,7 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
 
 enum class Scenario {
     Quad, Mesh, GBuffer, Cutout, Transform,
-    GlobalLoop, GlobalAtomic, GlobalDynamicLoadStoreLoad, GlobalDynamicStores,
+    GlobalLoop, GlobalAtomic, GlobalDynamicLoadStoreLoad, GlobalDynamicStores, GlobalVolatileStores,
     GlobalDynamicAtomic, GlobalDynamicVolatile, GlobalAlias, GlobalConditional,
     Msaa, Coverage, VertexTexture, VertexWrite
 };
@@ -694,10 +694,23 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         break;
     }
     case Scenario::GlobalDynamicStores: {
+        // Nothing reads or orders between the plain stores, so the last one is the only one anybody can see: Apple's
+        // compiler too leaves one store, of 3.0, and all three where they are volatile. (The resident-set search used to
+        // count its misses with an atomic between them, which kept them apart.)
         const unsigned stores = opcode_count(fs_asm, "stg.u32");
-        check(stores == 3, "three wide stores through a loaded pointer all remain, got " +
-                               std::to_string(stores));
+        check(stores == 1, "three plain stores to one place are the last of them, got " + std::to_string(stores));
+        const auto constant = [&](std::string_view bits) { return fs_asm.find(bits) != std::string::npos; };
+        check(constant("0x40400000") && !constant("0x3f800000") && !constant("0x40000000"),
+              "the store that remains is of 3.0, the last");
+        check(fs_asm.rfind("ldg.u32") > fs_asm.find("stg.u32"), "the final load follows the store");
         check(opcode_count(fs_asm, "ldg.u32") == 8, "the final wide load and root reads remain");
+        break;
+    }
+    case Scenario::GlobalVolatileStores: {
+        const unsigned stores = opcode_count(fs_asm, "stg.u32");
+        check(stores == 3, "three volatile stores through a loaded pointer all remain, got " +
+                               std::to_string(stores));
+        check(fs_asm.rfind("ldg.u32") > fs_asm.rfind("stg.u32"), "the volatile load follows the stores");
         break;
     }
     case Scenario::GlobalConditional: {
@@ -1035,6 +1048,7 @@ int main(int argc, char** argv)
         fixture(library, Scenario::GlobalAtomic, "atomic device-offset table loop", "quad_vs", "global_atomic_fs", global);
         fixture(library, Scenario::GlobalDynamicLoadStoreLoad, "loaded-pointer load/store/load", "quad_vs", "global_dynamic_lsl_fs", global);
         fixture(library, Scenario::GlobalDynamicStores, "three loaded-pointer stores", "quad_vs", "global_dynamic_stores_fs", global);
+        fixture(library, Scenario::GlobalVolatileStores, "three volatile loaded-pointer stores", "quad_vs", "global_volatile_stores_fs", global);
         fixture(library, Scenario::GlobalDynamicAtomic, "loaded-pointer atomic ordering", "quad_vs", "global_dynamic_atomic_fs", global);
         fixture(library, Scenario::GlobalDynamicVolatile, "loaded-pointer volatile ordering", "quad_vs", "global_dynamic_volatile_fs", global);
         // Coherent device accesses require VulkanMemoryModel, which the Direct profile does not expose;

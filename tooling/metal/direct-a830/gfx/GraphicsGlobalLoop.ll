@@ -201,6 +201,17 @@ entry:
   ret <4 x float> %out
 }
 
+define <4 x float> @global_volatile_stores_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  store volatile float 1.000000e+00, ptr addrspace(1) %q, align 4
+  store volatile float 2.000000e+00, ptr addrspace(1) %q, align 4
+  store volatile float 3.000000e+00, ptr addrspace(1) %q, align 4
+  %v = load volatile float, ptr addrspace(1) %q, align 4
+  %out = insertelement <4 x float> zeroinitializer, float %v, i64 0
+  ret <4 x float> %out
+}
+
 define <4 x float> @global_dynamic_atomic_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
 entry:
   %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 4
@@ -281,7 +292,7 @@ exit:
   ret <4 x float> %out
 }
 
-!air.fragment = !{!0, !17, !30, !31, !32, !33, !34, !35, !36}
+!air.fragment = !{!0, !17, !30, !31, !32, !33, !34, !35, !36, !37}
 !air.version = !{!9}
 !air.language_version = !{!10}
 !0 = !{ptr @global_loop_fs, !1, !2}
@@ -293,6 +304,7 @@ exit:
 !34 = !{ptr @global_dynamic_coherent_fs, !1, !20}
 !35 = !{ptr @global_alias_fs, !1, !22}
 !36 = !{ptr @global_conditional_fs, !1, !24}
+!37 = !{ptr @global_volatile_stores_fs, !1, !20}
 !20 = !{!12, !21}
 !21 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"device float *", !"air.arg_name", !"ptrs"}
 !22 = !{!12, !21, !23}
