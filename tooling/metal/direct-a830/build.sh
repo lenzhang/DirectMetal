@@ -96,6 +96,7 @@ sources=(
   tooling/metal/c179/direct/DirectWait.inc
   tooling/metal/turnip-a830/frontend/NativeAdrenoDirectShared.h
   package/PianoA830/adreno830/NativeAdrenoABI.h
+  package/PianoA830/adreno830/A830Regs.h # blit/DirectBlitTests.cpp
   package/PianoA830/board/PianoGpuInputs.h
   package/PianoA830/kits/AdrenoPM4/AdrenoPM4.h
   package/PianoA830/kits/AdrenoPM4/AdrenoPM4.c

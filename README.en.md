@@ -190,6 +190,13 @@ The tree check covers licences, includes and binary inputs. Pack tests use synth
 The next two suites cover Turnip cache keys and WindowServer ledger accounting. The ledger suite needs a C++20 compiler
 with AddressSanitizer and UndefinedBehaviorSanitizer. The last command requires Xcode for the frontend and trace harnesses.
 
+Before a release, and after a change in `tooling/metal/direct-a830/`, run the engine tests too, with no failure. Neither the
+bundle command nor CI runs them:
+
+```sh
+DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test
+```
+
 ## Repository map
 
 | Path | Start here for |

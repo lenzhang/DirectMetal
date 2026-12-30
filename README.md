@@ -191,6 +191,12 @@ python3 tooling/metal/test-metal-host.py
 后者需要支持 AddressSanitizer 和 UndefinedBehaviorSanitizer 的 C++20 编译器。
 最后一条命令依赖 Xcode，运行前端与跟踪测试。
 
+改动 `tooling/metal/direct-a830/` 或发布前，还要运行引擎测试，失败数必须为 0。打包命令和 CI 都不运行这些测试：
+
+```sh
+DIRECT_A830_ARCH=arm64 tooling/metal/direct-a830/build.sh --test
+```
+
 ## 仓库目录
 
 | 路径 | 内容 |

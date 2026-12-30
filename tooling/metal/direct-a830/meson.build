@@ -142,6 +142,14 @@ test('stream-walk', stream_walk_tests, suite : ['piano-direct-a830', 'piano-dire
 register_table_tests = executable('piano-register-table-tests', ['register_table_tests.cpp', 'piano/AdrenoPM4.c'],
   include_directories : piano_inc, override_options : piano_cpp)
 test('register-table', register_table_tests, suite : ['piano-direct-a830', 'piano-direct-render'])
+# The packet builders alone, each against its own decoder. Their test_*.sh scripts add arm64e, the sanitizers, the register
+# XML and the source mutants.
+foreach name, module : {'vfd' : 'DirectVfdPm4', 'rop' : 'DirectRopStatePm4', 'blit' : 'DirectBlitPm4'}
+  test(name + '-packets', executable('piano-' + name + '-packet-tests',
+    [name / module + '.cpp', name / module.replace('StatePm4', '').replace('Pm4', '') + 'Tests.cpp', 'piano/AdrenoPM4.c'],
+    include_directories : piano_inc, cpp_args : '-ffp-contract=off', override_options : piano_cpp),
+    suite : 'piano-direct-a830')
+endforeach
 video_codec_tests = custom_target('video-codec-tests',
   input : 'kernels/video_codec_tests.mm', output : 'piano-video-codec-tests',
   depend_files : files('kernels/video_codec.h', 'tex/VideoFormats.hpp', 'tex/DirectFormats.inc',
