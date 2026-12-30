@@ -201,6 +201,9 @@ patches=(
   # Emulated object functions dispatched via multi-region drawMeshThreads: (partial object threadgroups) index
   # their output slot at base + WorkgroupId over ceil(threads_per_grid / L) instead of raw WorkgroupId.
   "$here/air/0091-translator-emulated-object-multi-region-slots.patch"
+  # What Apple's OpenGL renderer generates: a discard in a module without a Metal language version, and byte buffers with
+  # the element size of what they are read by.
+  "$here/air/0092-translator-opengl-discard-and-byte-buffers.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
@@ -282,7 +285,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1965 asks the device for the residency a function reads (0088).
   # 1966 searches resident pointer tables by a compact loop without unread ExecutionStatus atomics (0090).
   # 1967 places multi-region emulated object slots at base + WorkgroupId over ceil(threads / L) (0091).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1967;/' \
+  # 1968 translates the OpenGL renderer's discards and byte buffers (0092: two refusals become translations).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1968;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

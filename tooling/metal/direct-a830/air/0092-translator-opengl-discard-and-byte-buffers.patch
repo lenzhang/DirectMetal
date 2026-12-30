@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0091.
+# Piano modification: two refusals of what Apple's OpenGL renderer generates become translations. A fragment function that
+# discards in a module without a Metal language version (every GLSL discard, and the renderer's own test around an
+# aliased point) discards as one of MSL 2.2; and a plain buffer of bytes takes any stated element size (the renderer
+# describes the vertex and instance numbers it fetches itself as `uchar` of size 4).
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -465,7 +465,12 @@
+         }
+         _ => layout,
+     };
+-    size_and_align(p.ty.size, p.ty.align, metadata_layout.alloc_size, site)?;
++    // A plain buffer of bytes: Apple's OpenGL renderer describes the vertex and instance numbers it
++    // fetches itself as `uchar` of size 4, the size of what it loads. The code addresses bytes,
++    // so the size is a hint only the reflection repeats.
++    let bytes = buffer.layout.is_none() && matches!(types.get(pointee), Some(Type::Int(8)));
++    let size = p.ty.size.filter(|_| !bytes);
++    size_and_align(size, p.ty.align, metadata_layout.alloc_size, site)?;
+     // The buffer extent still describes the entire referenced object.
+     if buffer
+         .buffer_size
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2221,6 +2221,7 @@
+     let st = b.struct_ty(&[f32t, i32t]);
+     let arr = b.array(i32t, 4);
+     let packed = b.array(f32t, 3);
++    let byte = b.int(8);
+     let m = b.finish().unwrap();
+     let mut me = meter();
+     let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut me).unwrap();
+@@ -2288,6 +2289,20 @@
+         check(&fields, &param(Some(12), Some(4), None, s0), st),
+         Err(AbiError::TypeSizeMismatch)
+     );
++    // A plain buffer of bytes takes any size: the OpenGL renderer states 4 for its vertex numbers.
++    assert_eq!(
++        check(&fields, &param(Some(4), Some(4), None, None), byte),
++        Ok(())
++    );
++    // The same size for another pointee, and a bad alignment, are still refused.
++    assert_eq!(
++        check(&fields, &param(Some(8), Some(4), None, None), i32t),
++        Err(AbiError::TypeSizeMismatch)
++    );
++    assert_eq!(
++        check(&fields, &param(Some(4), Some(3), None, None), byte),
++        Err(AbiError::TypeSizeMismatch)
++    );
+     // Alignment is not a power of two.
+     assert_eq!(
+         check(&fields, &param(Some(8), Some(3), None, s0), st),
+diff --git a/crates/metal2vulkan/src/lower/fragment/discard.rs b/crates/metal2vulkan/src/lower/fragment/discard.rs
+--- a/crates/metal2vulkan/src/lower/fragment/discard.rs
++++ b/crates/metal2vulkan/src/lower/fragment/discard.rs
+@@ -18,8 +18,9 @@
+ //!   - no tangled instruction: [`DiscardForm::Terminate`] (`OpTerminateInvocation` where the
+ //!     profile has it, else `OpKill`): nothing after the site can tell it from a helper;
+ //!   - otherwise demote or predication as at MSL 2.3.
+-//! - A module that does not state its language version cannot say which semantics apply: a discard
+-//!   there is `Unsupported{Lowering(Fragment), NotImplemented}`.
++//! - A module that states no Metal language version is the OpenGL renderer's (GLSL, and the discard
++//!   it adds itself around an aliased point): as below MSL 2.3. GLSL leaves derivatives after a
++//!   discard undefined, so either form is right, and Metal runs both versions alike.
+ //!
+ //! Non-quad subgroup operations are the simdgroup-scope group operations, simdgroup matrices and
+ //! asynchronous copies, the AGX lane intrinsics, and barriers.
+@@ -140,10 +141,6 @@
+     }
+ }
+ 
+-fn not_lowered() -> Error {
+-    Unsupported::not_implemented(Feature::Lowering(LowerFamily::Fragment)).into()
+-}
+-
+ /// Whether `v` is a pointer into `Thread` memory (private to the invocation, so a store to it is
+ /// no side effect of a discarded invocation).
+ fn is_thread_ptr(cx: &SelectCx<'_>, v: Value) -> bool {
+@@ -587,10 +584,10 @@
+     if sites.is_empty() {
+         return Ok(planned);
+     }
+-    let Some(LanguageVersion(version)) = cx.entry.language else {
+-        return Err(not_lowered());
+-    };
+-    let demote_semantics = version >= DEMOTE_SEMANTICS;
++    let demote_semantics = cx
++        .entry
++        .language
++        .is_some_and(|LanguageVersion(version)| version >= DEMOTE_SEMANTICS);
+     let helper = if cx.profile.fields().fragment.demote_to_helper {
+         DiscardForm::Demote
+     } else {
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment.rs b/crates/metal2vulkan/src/tests/engine_fragment.rs
+--- a/crates/metal2vulkan/src/tests/engine_fragment.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment.rs
+@@ -369,10 +369,10 @@
+     }
+ }
+ 
+-/// A module that does not state its language version cannot say which discard semantics apply, so a
+-/// discard there is refused.
++/// A module without a Metal language version (the OpenGL renderer's) discards as MSL 2.2 does: it
++/// terminates where nothing after the site can tell.
+ #[test]
+-fn a_discard_without_a_language_version_is_refused() {
++fn a_discard_without_a_language_version_terminates() {
+     let src = engine_dir().join("fragment_discard_msl22.ll");
+     let text = std::fs::read_to_string(&src).expect("fixture text");
+     let stripped: String = text
+@@ -392,13 +392,7 @@
+         .into_iter()
+         .find(|(s, _)| s == "moltenvk-m3")
+         .expect("moltenvk-m3");
+-    assert_eq!(
+-        refusal(&bc, "discard_terminate", &p),
+-        (
+-            Feature::Lowering(LowerFamily::Fragment),
+-            Needs::NotImplemented
+-        )
+-    );
++    check_form(&bc, "discard_terminate", "moltenvk-m3", &p, DiscardForm::Terminate);
+ }
+ 
+ /// The input attachments `a` declares, by color index, each an `INPUT_ATTACHMENT` descriptor.
