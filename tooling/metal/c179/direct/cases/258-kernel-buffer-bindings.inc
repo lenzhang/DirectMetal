@@ -6,7 +6,7 @@
 // case is reported before the test fails.
 // A function a library does not have is an answer, not a failure: Espresso asks for elementwise_add_f16_pack4 on every system.
 
-namespace dm257Fixture {
+namespace dm258Fixture {
 
 struct Seen {
     size_t a, b;                // the bytes of each slot
@@ -15,16 +15,16 @@ struct Seen {
 };
 std::vector<Seen> seen;
 
-} // namespace dm257Fixture
+} // namespace dm258Fixture
 
-static void dm257(id<MTLDevice> device, char** argv)
+static void dm258(id<MTLDevice> device, char** argv)
 {
-    using namespace dm257Fixture;
+    using namespace dm258Fixture;
     reachFixture::open(argv);
     NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
     void* plugin = dlopen(executable.fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL);
     const auto lost = plugin ? reinterpret_cast<uint64_t (*)()>(dlsym(plugin, "_ZN5piano6direct19total_failure_countEv")) : nullptr;
-    require(lost, "dm257 the failure count");
+    require(lost, "dm258 the failure count");
     NSError* error = nil;
     auto library = [device newLibraryWithSource:@R"(#include <metal_stdlib>
         using namespace metal;
@@ -36,10 +36,10 @@ static void dm257(id<MTLDevice> device, char** argv)
         kernel void constants(constant ushort& a [[buffer(0)]], device ushort* b [[buffer(1)]], uint i [[thread_position_in_grid]])
         { b[i] = a; }
         kernel void special(device float* b [[buffer(0)]]) { b[0] = twice ? 2 : 1; })" options:nil error:&error];
-    require(library, error.localizedDescription.UTF8String ?: "dm257 library");
+    require(library, error.localizedDescription.UTF8String ?: "dm258 library");
     const auto kernel = [&](NSString* name) {
         auto state = [device newComputePipelineStateWithFunction:[library newFunctionWithName:name] error:&error];
-        require(state, error.localizedDescription.UTF8String ?: "dm257 kernel");
+        require(state, error.localizedDescription.UTF8String ?: "dm258 kernel");
         return state;
     };
     id<MTLComputePipelineState> halves = kernel(@"halves"), bytes = kernel(@"bytes"), constants = kernel(@"constants");
@@ -102,7 +102,7 @@ static void dm257(id<MTLDevice> device, char** argv)
     unsigned wrong = 0;
     for (const auto& test : cases) @autoreleasepool {
         const auto report = [&](const std::string& what) {
-            std::fprintf(stderr, "dm257 %s: %s\n", test.name, what.c_str());
+            std::fprintf(stderr, "dm258 %s: %s\n", test.name, what.c_str());
             ++wrong;
         };
         const uint64_t failed = lost();
@@ -157,13 +157,13 @@ static void dm257(id<MTLDevice> device, char** argv)
     if (missing || ![error.domain isEqualToString:MTLLibraryErrorDomain] || error.code != MTLLibraryErrorFunctionNotFound ||
         ![error.localizedDescription isEqualToString:@"Function elementwise_add_f16_pack4 was not found in the library"] ||
         lost() != failed) {
-        std::fprintf(stderr, "dm257 a missing function: %s code %ld, %llu failures counted\n",
+        std::fprintf(stderr, "dm258 a missing function: %s code %ld, %llu failures counted\n",
                      error.localizedDescription.UTF8String ?: "no error", long(error.code), (unsigned long long)(lost() - failed));
         ++wrong;
     }
-    require(![library newFunctionWithName:@"elementwise_add_f16_pack4" constantValues:values error:nil], "dm257 without an error pointer");
+    require(![library newFunctionWithName:@"elementwise_add_f16_pack4" constantValues:values error:nil], "dm258 without an error pointer");
     error = nil;
-    require([library newFunctionWithName:@"special" constantValues:values error:&error] && !error, "dm257 a function of the library");
-    require(!wrong, ("dm257 " + std::to_string(wrong) + " wrong").c_str());
-    printf("dm257: %zu bindings between two good dispatches, no command buffer lost\n", std::size(cases));
+    require([library newFunctionWithName:@"special" constantValues:values error:&error] && !error, "dm258 a function of the library");
+    require(!wrong, ("dm258 " + std::to_string(wrong) + " wrong").c_str());
+    printf("dm258: %zu bindings between two good dispatches, no command buffer lost\n", std::size(cases));
 }
