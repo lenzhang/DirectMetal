@@ -27,7 +27,8 @@ namespace {
 // 10: the stages of a patch pipeline, by a mask of the stages present (tessellation, 2026-12-24; that branch alone used 9).
 // 11: and the slots whose elements may end inside a word (2026-12-25).
 // 12: and an ordinary stage has amplification 0; 1 is a stage amplified for a count of one (2026-12-26).
-constexpr uint32_t artifact_version = 12;
+// 13: and which vertex locations the function declares as float (integer formats are converted, 2026-12-31).
+constexpr uint32_t artifact_version = 13;
 using namespace piano::a830::artifact;
 thread_local RenderCacheScope* active_cache = nullptr;
 
@@ -43,7 +44,7 @@ void pack_stage(std::vector<std::byte>& bytes, const gfx_air_stage& stage)
     const std::array info{stage.bindings, stage.writes, stage.heap_slots, stage.force_sample_shading,
                           stage.amplification, stage.no_memory_writes, stage.second_output,
                           stage.negative_one_to_one, stage.patch_type, stage.control_points, stage.push_base,
-                          stage.tail_buffers};
+                          stage.tail_buffers, stage.float_attributes};
     append(bytes, std::span<const uint32_t>(info));
     append(bytes, std::span<const uint32_t>(stage.attributes));
 }
@@ -55,13 +56,13 @@ struct Stage {
           arguments(reader.read<gfx_air_word>()), specs(reader.read<gfx_air_spec>()),
           blob(reader.read<uint8_t>()), info(reader.read<uint32_t>()), attributes(reader.read<uint32_t>())
     {
-        if (words.empty() || entry.empty() || entry.back() != '\0' || info.size() != 12 ||
+        if (words.empty() || entry.empty() || entry.back() != '\0' || info.size() != 13 ||
             attributes.size() != std::size(stage.attributes))
             throw std::runtime_error("invalid linked shader cache metadata");
         stage = {words.data(), words.size(), entry.data(), resources.data(), resources.size(),
                  push.data(), push.size(), arguments.data(), arguments.size(), specs.data(), specs.size(),
                  blob.data(), blob.size(), info[0], info[1], info[2], info[3], {}, info[4], info[5], info[6],
-                 info[7], info[8], info[9], info[10], info[11]};
+                 info[7], info[8], info[9], info[10], info[11], info[12]};
         std::ranges::copy(attributes, stage.attributes);
     }
 

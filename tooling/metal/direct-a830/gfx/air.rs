@@ -164,6 +164,7 @@ struct AirStage {
     control_points: u32,
     push_base: u32,
     tail_buffers: u32,
+    float_attributes: u32,
     extended: [[u8; 8]; 8],
     export_flags: u32,
 }
@@ -526,7 +527,8 @@ fn library(bytes: &[u8]) -> Result<Library, String> {
 }
 
 // The backend's VFD consumes the shader's native values. The frontend
-// independently configures buffer addresses, strides and conversion formats.
+// independently configures buffer addresses, strides and conversion formats;
+// whether the function reads an attribute as float goes along (float_attributes).
 fn vertex_descriptor(function: &Function, budget: &Budget) -> Result<VertexDescriptor, String> {
     let properties = function
         .properties(budget)
@@ -577,6 +579,16 @@ fn vertex_descriptor(function: &Function, budget: &Budget) -> Result<VertexDescr
             .insert(index, VertexAttributeDescriptor::new(format, 0, index));
     }
     Ok(layout)
+}
+
+// Whether a fixed-function attribute of vertex_descriptor() is one the function declares as float or half.
+fn is_float(format: vk::Format) -> bool {
+    use vk::Format as F;
+    matches!(
+        format,
+        F::R32_SFLOAT | F::R32G32_SFLOAT | F::R32G32B32_SFLOAT | F::R32G32B32A32_SFLOAT
+            | F::R16_SFLOAT | F::R16G16_SFLOAT | F::R16G16B16_SFLOAT | F::R16G16B16A16_SFLOAT
+    )
 }
 
 // A metal enum from the raw value the pipeline descriptor carries.
@@ -688,6 +700,7 @@ struct Translation<'a> {
     control_points: u32,
     push_base: u32,
     tail_buffers: u32,
+    float_attributes: u32,
 }
 
 impl<'a> Translation<'a> {
@@ -718,6 +731,9 @@ impl<'a> Translation<'a> {
                     .get_mut(attribute.location as usize)
                     .ok_or("graphics attribute location exceeds the VFD range")?;
                 *location = binding.buffer_index;
+                if is_float(attribute.format) {
+                    result.float_attributes |= 1 << attribute.location;
+                }
             }
         }
         result.reflect(&pipeline.layout, &pipeline.interface, metal_stage, samples)?;
@@ -755,6 +771,7 @@ impl<'a> Translation<'a> {
             control_points: 0,
             push_base: 0,
             tail_buffers: 0,
+            float_attributes: 0,
         })
     }
 
@@ -1090,6 +1107,7 @@ impl<'a> Translation<'a> {
             control_points: self.control_points,
             push_base: self.push_base,
             tail_buffers: self.tail_buffers,
+            float_attributes: self.float_attributes,
             extended: [[0; 8]; 8],
             export_flags: 0,
         }

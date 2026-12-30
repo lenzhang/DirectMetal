@@ -501,9 +501,11 @@ FetchLayout encode_fetch_layout(detail::PacketWriter w, const VertexState& state
             const FormatInfo info = format_info(attr.format);
             const bool instanced = buffer.step_function == StepFunction::PerInstance;
             dest[i] = plan.writemask[i] | (shader ? shader->destinations[i] : attr.shader_regid) << 4;
+            // FLOAT on an integer format converts the value and the missing w (Turnip's USCALED and SSCALED rows,
+            // fd6_format_table.c), as Metal does for an attribute the function declares as float.
             decode[2 * i] = attr.buffer_index | attr.offset << 5 |
                             (instanced ? 1u << 17 : 0u) | info.hw_format << 20 |
-                            info.swap << 28 | 1u << 30 | (info.is_int ? 0u : 1u << 31);
+                            info.swap << 28 | 1u << 30 | (info.is_int && !attr.float_input ? 0u : 1u << 31);
             decode[2 * i + 1] = instanced ? buffer.step_rate : 1u;
         }
         w.registers(kRegVfdDestCntl, std::span(dest).first(plan.slot_count));

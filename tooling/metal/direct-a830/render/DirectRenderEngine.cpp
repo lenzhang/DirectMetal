@@ -1381,7 +1381,7 @@ FinishedFetch finish_fetch(const Pipeline& pipeline, gfx::Program program)
             // Validate the source layout with the standalone VFD builder's
             // full-register convention. Install the ir3 component regid
             // below, including nonzero components and packed inputs.
-            uint32_t(attribute.fetch_slot) * 8u, attribute.components
+            uint32_t(attribute.fetch_slot) * 8u, attribute.components, attribute.is_float
         };
         registers.destinations.at(attribute.fetch_slot) = attribute.regid;
         result.inputs.push_back({attribute.index, source, step});

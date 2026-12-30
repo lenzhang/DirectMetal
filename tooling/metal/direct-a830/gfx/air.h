@@ -163,6 +163,9 @@ struct gfx_air_stage {
      * end on one, so a buffer may end inside a word it reads. Such a word is the bytes the buffer
      * holds, and 0 for the rest (DirectGraphicsCompiler.c, lower_data). */
     uint32_t tail_buffers;
+    /* GFX_VERTEX: a bit for each linked vertex location whose [[attribute(n)]] the function declares as float
+     * or half. Metal converts an integer vertex format that such an attribute reads: 5 is read as 5.0. */
+    uint32_t float_attributes;
     /* Fragment stage, from the pipeline (the translator leaves both 0). */
     struct gfx_extended_output extended[GFX_COLOR_SLOTS];
     /* Where the stage blends: the pass's sample count (GFX_EXPORT_SAMPLES), and alpha-to-coverage and

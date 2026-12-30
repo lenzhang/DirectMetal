@@ -94,6 +94,7 @@ struct Attribute {
     uint8_t fetch_slot; // Dense hardware VFD input index.
     uint8_t regid;
     uint8_t components; // VFD destination write mask.
+    bool is_float;      // The function declares it as float or half: the fetch converts an integer format.
 };
 
 struct ProgramInfo {

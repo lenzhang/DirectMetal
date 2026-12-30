@@ -125,7 +125,7 @@ struct FormatInfo {
     uint32_t bytes = 0;          // bytes per component (the packed formats: of the 32-bit word)
     uint32_t size = 0;           // bytes of one fetch: components * bytes, 4 for the packed formats
     FormatKind kind = FormatKind::Float;
-    bool is_int = false;         // pure integer: FLOAT bit clear, raw integers
+    bool is_int = false;         // pure integer: raw integers, FLOAT clear unless the shader's input is float
 };
 
 FormatInfo format_info(VertexFormat format) noexcept;
@@ -153,6 +153,7 @@ struct VertexAttribute {
     uint32_t buffer_index = 0;
     uint32_t shader_regid = kInvalidRegid;   // a3xx_regid: register * 8 + component; .x of one
     uint8_t used_mask = 0;                   // components the shader reads; 0 = all
+    bool float_input = false;                // the shader declares it as float: an integer format is converted
 };
 
 // vertex_id and instance_id are the VFD sideband registers. base_vertex and

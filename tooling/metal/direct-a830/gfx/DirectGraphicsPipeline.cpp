@@ -70,6 +70,7 @@ struct Stage {
     uint32_t second_output = 0;
     uint32_t negative_one_to_one = 0;
     uint32_t patch_type = 0, control_points = 0, push_base = 0, tail_buffers = 0;
+    uint32_t float_attributes = 0;
     std::array<gfx_extended_output, GFX_COLOR_SLOTS> extended{};
     uint32_t export_flags = 0;
 };
@@ -877,6 +878,7 @@ struct DirectGraphicsPipeline::Impl {
                 stage.control_points = air.control_points;
                 stage.push_base = air.push_base;
                 stage.tail_buffers = air.tail_buffers;
+                stage.float_attributes = air.float_attributes;
                 std::ranges::copy(air.extended, stage.extended.begin());
                 stage.export_flags = air.export_flags;
                 stage.slots = stage_slots(stage);
@@ -1182,7 +1184,8 @@ ProgramInfo DirectGraphicsPipeline::Impl::program_info(Program program) const
                 if (index >= GFX_VERTEX_ATTRIBUTES)
                     throw std::runtime_error("ir3 vertex input has no Metal attribute");
                 result.attributes.push_back({uint8_t(index), uint8_t(slot), uint8_t(input.regid),
-                                             uint8_t(input.compmask)});
+                                             uint8_t(input.compmask),
+                                             bool((*stages)[GFX_VERTEX].float_attributes >> slot & 1)});
             }
         }
     }

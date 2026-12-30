@@ -460,6 +460,41 @@ void all_formats_test()
     }
 }
 
+// An integer format behind an input the shader declares as float is the integer's value, with 1.0 for a missing w
+// (OpenGL's glVertexAttribPointer without normalization; Metal's float2 of a UShort2). Other formats do not change.
+void float_input_test()
+{
+    Memory memory;
+    for (const Shape& shape : kShapes) {
+        const uint32_t bytes = shape_size(shape);
+        const bool integer = shape.kind == 'u' || shape.kind == 's';
+        VertexState state;
+        const uint64_t iova = 0x100000ull * (shape.raw + 1);
+        state.buffers[0] = vertex_buffer(iova, 3 * bytes, bytes);
+        state.attributes[0] = attribute(VertexFormat(shape.raw), 0, 0, 0);
+        state.attributes[0].float_input = true;
+        state.attributes[0].used_mask = 0xf;
+        state.draws.push_back(triangle(3, 1));
+        const std::vector<uint8_t>& data = memory.add(iova, pattern(3 * bytes, shape.raw + 7));
+        const VfdStream stream = decoded(checked_encode(state));
+        const std::string what = std::string(format_name(VertexFormat(shape.raw))) + " of a float input";
+        same(stream.final.decode[0].instr >> 31, 1u, (what + ": VFD_DECODE FLOAT").c_str());
+        same(stream.final.decode[0].instr >> 20 & 0xffu, shape.hw, (what + ": VFD_DECODE format").c_str());
+        for (uint32_t v = 0; v < 3; ++v) {
+            uint32_t want[4] = {};
+            oracle_decode(shape, data.data() + v * bytes, want);
+            const FetchRecord record = fetch(stream.final, memory.memory, v);
+            for (uint32_t c = 0; c < shape.components; ++c) {
+                if (integer)
+                    want[c] = std::bit_cast<uint32_t>(shape.kind == 'u' ? float(want[c]) : float(int32_t(want[c])));
+                same(record.regs[c], want[c], (what + ": component").c_str());
+            }
+            for (uint32_t c = shape.components; c < 4; ++c)
+                same(record.regs[c], c == 3 ? 0x3f800000u : 0u, (what + ": missing component").c_str());
+        }
+    }
+}
+
 // Every code of the normalized formats against integer rounding, and every
 // binary16 against the hardware's own conversion.
 void sweep_test()
@@ -2067,6 +2102,7 @@ const struct {
     {"header-parity", header_parity_test},
     {"format-table", format_table_test},
     {"all-formats", all_formats_test},
+    {"float-input", float_input_test},
     {"sweep", sweep_test},
     {"bgra", bgra_test},
     {"divisor", divisor_test},
