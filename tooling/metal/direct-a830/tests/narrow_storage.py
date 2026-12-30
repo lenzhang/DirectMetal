@@ -57,6 +57,7 @@ def run_lane(body, lane, cached, memory, lengths, unaligned):
     # the x component of invocation vectors. Model IOVAs as slot << 32.
     values, bits = {}, {}
     active = [True]
+    offsets = False
     for line in body:
         line = line.partition("//")[0].strip()
         if not line or line.startswith("block "):
@@ -112,6 +113,10 @@ def run_lane(body, lane, cached, memory, lengths, unaligned):
             value = 0
         elif op == "@load_local_invocation_id":
             value = lane
+        elif op == "@load_ubo" and args[0] == 2:
+            # The byte src8 is bound past the word its range starts at.
+            value = int(unaligned)
+            offsets = True
         elif op == "@load_ubo":
             slot, remainder = divmod(args[1], 16)
             assert not remainder
@@ -121,7 +126,7 @@ def run_lane(body, lane, cached, memory, lengths, unaligned):
             else:
                 assert args[0] == 3
                 address = 0 if slot in cached else slot
-                value = (int(slot == 1 and unaligned), address, lengths[slot], 0)
+                value = (0, address, lengths[slot], 0)
         elif op == "pack_64_2x32":
             value = args[0][0] | (args[0][1] << 32)
         elif op == "@bindless_resource_ir3":
@@ -132,7 +137,6 @@ def run_lane(body, lane, cached, memory, lengths, unaligned):
                 value = 0xa5  # Confirm the result mask even with a nonzero safe value.
             else:
                 slot, offset = args if op == "@load_ssbo" else divmod(args[0], 1 << 32)
-                offset -= int(slot == 1 and unaligned)
                 assert slot in (1, 3) and 0 <= offset <= lengths[slot] - width
                 if op == "@load_ssbo":
                     assert offset % width == 0
@@ -141,6 +145,7 @@ def run_lane(body, lane, cached, memory, lengths, unaligned):
             raise AssertionError(line)
         values[dst] = value if isinstance(value, tuple) else value & ((1 << bits[dst]) - 1)
     assert active == [True]
+    return offsets
 
 
 def check_copy(body, cached):
@@ -148,10 +153,15 @@ def check_copy(body, cached):
     # shorter than a word. Sentinels follow the ends of the output views.
     extra_cases = [((0, 0, 8, 8), False, False), ((4, 8, 3, 5), False, False),
                    ((4, 8, 1, 2), False, False)]
+    scratch = {slot: bytearray(8) for slot in SLOTS}
+    offsets = run_lane(body, 0, cached, scratch, dict.fromkeys(SLOTS, 8), False)
+    assert not offsets or not cached
     for sizes, unaligned, alias in CASES + extra_cases:
+        if unaligned != offsets:
+            continue  # The engine takes the variant that adds the offset for such a buffer alone.
         lengths = dict(zip(SLOTS, sizes))
         byte_isam = sizes[0] >= 4 and sizes[0] % 4 == 0 and not unaligned and not alias
-        expected_slots = [slot for slot, isam in ((1, byte_isam), (3, sizes[1] >= 4)) if isam]
+        expected_slots = [slot for slot, isam in ((1, byte_isam), (3, sizes[1] >= 4)) if isam and not offsets]
         if cached != expected_slots:
             continue
         sentinel = b"\xcc" * 18
@@ -161,13 +171,17 @@ def check_copy(body, cached):
             memory[5][:lengths[1]] = memory[1][:lengths[1]]
             memory[1] = memory[5]
         reference = {slot: bytes(memory[slot]) for slot in SLOTS}
+        if unaligned:
+            memory[1] = b"\x5a" + memory[1]
+            lengths[1] += 1
         for lane in (3, 0, 7, 2, 1, 5, 4, 6, 0xffffffff):
             run_lane(body, lane, cached, memory, lengths, unaligned)
         for src, dst, width in [(1, 5, 1), (3, 7, 2)]:
             written = lengths[dst] // width * width
-            copied = min(written, lengths[src] // width * width)
+            copied = min(written, sizes[SLOTS.index(src)] // width * width)
             expected = reference[src][:copied] + bytes(written - copied) + reference[dst][written:]
             assert memory[dst] == expected, (cached, sizes, dst, memory[dst], expected)
+    return offsets
 
 
 def main(directory):
@@ -196,9 +210,8 @@ def main(directory):
         body = shader.split("impl main {", 1)[1].split("\n}", 1)[0]
         sizes = re.findall(r"^\s*(\d+)\s+%\d+ = @load_ssbo", body, re.M)
         cached = sorted({{"32": 1, "16": 3}[width] for width in sizes})
-        check_copy(body.splitlines(), cached)
-        observed.add(tuple(cached))
-    assert observed == {(1, 3), (1,), (3,), ()}
+        observed.add((tuple(cached), check_copy(body.splitlines(), cached)))
+    assert observed == {((1, 3), False), ((1,), False), ((3,), False), ((), False), ((), True)}
 
 
 if __name__ == "__main__":

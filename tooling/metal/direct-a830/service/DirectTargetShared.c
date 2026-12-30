@@ -175,6 +175,8 @@ piano_direct_variant_hash(uint32_t chip_id,
       }
       for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i)
          sha256_update_u32(&ctx, abi->storage_bindings[i]);
+      if (abi->bind_offsets)
+         sha256_update_u32(&ctx, abi->bind_offsets);
    }
    /* Give the GEMM path its own capture key for the same translated source. */
    if (abi && piano_direct_mps_gemm_entry(metal_entry) && piano_direct_mps_gemm_enabled()) {

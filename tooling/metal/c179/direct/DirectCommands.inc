@@ -5518,6 +5518,8 @@ static std::shared_ptr<native::ArgumentResources> directArgumentResources(NAMDir
                 dispatch.bindings.push_back(slot.scene->structure->bind(i));
                 continue;
             }
+            // A slot without a buffer, or whose offset leaves nothing of it, stays unbound: the engine has it read zeros
+            // and drops its writes, as an Apple GPU does.
             native::Buffer buffer;
             size_t offset = slot.offset, length = 0;
             if (slot.bytes) {
@@ -5527,18 +5529,18 @@ static std::shared_ptr<native::ArgumentResources> directArgumentResources(NAMDir
                     slot.inlineBuffer = engine.copy_inline_ordinary({static_cast<const std::byte*>(slot.bytes.bytes),
                                                                     slot.bytes.length});
                 if (offset >= slot.bytes.length)
-                    throw std::out_of_range("Direct inline byte offset exceeds its copy");
+                    continue;
                 dispatch.bindings.push_back({i, {}, offset, slot.bytes.length - offset, {}, slot.inlineBuffer});
                 continue;
             } else if (slot.buffer) {
                 if (offset >= slot.buffer.length)
-                    throw std::out_of_range("Direct buffer view exceeds its Metal resource");
+                    continue;
                 length = slot.buffer.length - offset;
                 buffer = [slot.buffer computeBinding];
                 [self.commandBuffer trackRange:[slot.buffer directRange].region(offset, length)
                                          write:!_pipeline->readOnlyBuffers[i]];
             } else {
-                continue;   // unbound: the engine refuses a slot the shader accesses, zero-fills a size-only one
+                continue;
             }
             if (!buffer || !length)
                 throw std::invalid_argument("missing or out-of-range Direct compute buffer");

@@ -1426,10 +1426,13 @@ private:
             }
             if (entry[0] != entry[1] || (resident && (entry[3] || entry[0] < end)))
                 return false;
-            if (entry[3]) {
-                if (!options_.raytracing || entry[3] > PIANO_RT_TLAS ||
-                    !rt::validate_bvh(resolve(entry[0], entry[2]), entry[0],
-                                      unsigned(entry[3]), resolve))
+            const uint64_t kind = entry[3] >> PIANO_ROOT_KIND_SHIFT;
+            const auto past_word = uint32_t(entry[3]);
+            if (past_word && (kind || past_word > 3 || entry[0] % 4 || entry[2] <= past_word))
+                return false;
+            if (kind) {
+                if (!options_.raytracing || kind > PIANO_RT_TLAS ||
+                    !rt::validate_bvh(resolve(entry[0], entry[2]), entry[0], unsigned(kind), resolve))
                     return false;
                 if (job.current.observed)
                     job.current.observed->acceleration_structures[i - PIANO_ROOT_FIRST_SLOT] = entry[0];

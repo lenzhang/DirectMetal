@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 18;
+inline constexpr uint32_t format_version = 19;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 
 using Digest = std::array<uint8_t, 32>;
@@ -93,7 +93,7 @@ static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
 static_assert(unchanged<piano_direct_descriptor, 10, 40>, "piano_direct_descriptor changed");
 static_assert(unchanged<piano_direct_push_word, 4, 16>, "piano_direct_push_word changed");
 static_assert(unchanged<piano_direct_rt_slot, 4, 16>, "piano_direct_rt_slot changed");
-static_assert(unchanged<piano_direct_air_abi, 17 + PIANO_DIRECT_BINDINGS, 240>, "piano_direct_air_abi changed");
+static_assert(unchanged<piano_direct_air_abi, 18 + PIANO_DIRECT_BINDINGS, 240>, "piano_direct_air_abi changed");
 
 #pragma pack(push, 1)
 struct FileHeader {

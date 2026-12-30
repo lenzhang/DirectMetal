@@ -54,10 +54,14 @@ CpuCopyCounters cpu_copy(CpuCopy cause) noexcept;
 enum class ZeroRead : unsigned {
     kernel_texture, // a kernel's texture slot, per dispatch
     draw_texture,   // a stage's texture slot, per state of the stage's bindings
-    draw_buffer,    // a stage's buffer slot, likewise (a kernel without its buffer is refused)
+    draw_buffer,    // a stage's buffer slot, likewise
+    kernel_buffer,  // a kernel's buffer slots, per dispatch that is without one it reads or writes
     count
 };
 void note_zero_read(ZeroRead what) noexcept;
+// Dispatches that bind a buffer at an address that is no multiple of four (piano_direct_air_abi::bind_offsets).
+void note_bind_offset() noexcept;
+uint64_t bind_offset_dispatches() noexcept;
 uint64_t zero_reads(ZeroRead what) noexcept;
 
 // Graphics pipeline key material (W-109): the bytes a key builder holds before hashing,

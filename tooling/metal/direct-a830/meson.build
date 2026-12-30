@@ -338,8 +338,13 @@ halves_air = custom_target('adjacent_halves.air',
   input : 'tests/adjacent_halves.metal', output : 'adjacent_halves.air',
   command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
              '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
+offsets_air = custom_target('bind_offsets.air',
+  input : 'tests/bind_offsets.metal', output : 'bind_offsets.air',
+  command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0',
+             '-fno-fast-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
 piano_model_shapes = [['pixel-reads', piano_pixel_reads_air], ['tile-fields', piano_tile_fields_air],
-  ['buffer-turns', turns_air], ['adjacent-halves', halves_air]]
+  ['buffer-turns', turns_air], ['adjacent-halves', halves_air],
+  ['bind-offsets', offsets_air]]
 if llvm_as.found()
   piano_model_shapes += [['merged-bias', custom_target('merged_bias.air',
     input : 'tests/merged_bias.ll', output : 'merged_bias.air',

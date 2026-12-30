@@ -691,6 +691,7 @@ struct Program {
     std::vector<piano_direct_spec> specialized_specs;
     std::mutex storage_mutex;
     std::map<uint32_t, std::shared_ptr<Program>> storage_variants;
+    std::map<uint32_t, std::shared_ptr<Program>> offset_variants; // by piano_direct_air_abi::bind_offsets
 };
 
 struct VariantKey {
@@ -1516,8 +1517,19 @@ struct EngineState {
             return it->second;
         if (variants.size() >= 4)
             return program.global_storage;
+        const char* error = nullptr;
+        auto variant = compile_variant(program, *source, mask, 0, &error);
+        if (!variant)
+            variant = program.global_storage;
+        return variants.emplace(mask, std::move(variant)).first->second;
+    }
 
-        auto abi = source->abi;
+    // `program` with the views of `isam` alone, for buffers bound at the slots of `offsets` past a word's first byte.
+    std::shared_ptr<Program> compile_variant(const Program& program, const AirSource& source, uint32_t isam,
+                                             uint32_t offsets, const char** error)
+    {
+        auto abi = source.abi;
+        abi.bind_offsets = offsets;
         if (!program.air) {
             abi.specs = program.specialized_specs.data();
             if (program.textures)
@@ -1527,12 +1539,29 @@ struct EngineState {
         variant->trace_name = program.trace_name;
         variant->blob = program.blob;
         variant->textures = program.textures;
-        const char* error = nullptr;
         variant->metal_local = program.metal_local;
-        if (!compile_native(variant, source->spirv, source->entry.c_str(), source->metal_entry.c_str(), &abi,
-                            mask, &error))
-            variant = program.global_storage;
-        return variants.emplace(mask, std::move(variant)).first->second;
+        if (!compile_native(variant, source.spirv, source.entry.c_str(), source.metal_entry.c_str(), &abi, isam, error))
+            return {};
+        return variant;
+    }
+
+    // Few kernels ever see such a buffer, and those the same slots each time: past four sets, one variant serves them all.
+    std::shared_ptr<Program> offset_program(Program& program, uint32_t offsets)
+    {
+        const auto source = program.air ? program.air : program.specialized_source.lock();
+        if (!source)
+            throw std::invalid_argument("a shader without its AIR source cannot take a buffer at an unaligned address");
+        std::lock_guard lock(program.storage_mutex);
+        auto& variants = program.offset_variants;
+        if (variants.size() >= 4 && !variants.contains(offsets))
+            offsets = program.shader.bindings;
+        if (const auto it = variants.find(offsets); it != variants.end())
+            return it->second;
+        const char* error = nullptr;
+        auto variant = compile_variant(program, *source, 0, offsets, &error);
+        if (!variant)
+            throw std::runtime_error(error);
+        return variants.emplace(offsets, std::move(variant)).first->second;
     }
 
     void prepare_dispatch(const DispatchWork& work, Submission& slot, DispatchStorage& storage, uint32_t tag,
@@ -1573,6 +1602,10 @@ struct EngineState {
 
         std::array<GpuRange, PIANO_DIRECT_BINDINGS> args{};
         std::array<Slice*, PIANO_DIRECT_BINDINGS> buffers{}; // The submission holds them.
+        // What a binding's address is past the word its range starts at: Metal takes any offset, and MPS binds 16-bit
+        // elements at odd indices. The shader adds it (offset_program).
+        std::array<uint8_t, PIANO_DIRECT_BINDINGS> bind_offsets{};
+        uint32_t offset_mask = 0;
         uint32_t inline_mask = 0;
         uint32_t bound = 0;
         for (const auto& bind : bindings) {
@@ -1605,10 +1638,17 @@ struct EngineState {
                 if (blas || tlas)
                     throw std::invalid_argument("a shader acceleration structure binding is missing");
                 const auto& slice = bind.buffer ? bind.buffer.slice_ : bind.inline_bytes.slice_;
-                if (!slice || slice->arena != arena || !bind.length ||
-                    (bind.offset % 4 && !slice->backing->imported) ||
-                    bind.offset > slice->bytes || bind.length > slice->bytes - bind.offset)
-                    throw std::invalid_argument("invalid GPU buffer binding");
+                if (!slice || slice->arena != arena)
+                    throw std::invalid_argument("a GPU buffer binding belongs to a different PianoA830 connection");
+                uint64_t address = slice->range().address + bind.offset;
+                uint64_t length = bind.length;
+                auto past_word = uint8_t(address % 4);
+                const bool translated = program.air || !program.specialized_source.expired();
+                if (!bind.length || bind.offset > slice->bytes || bind.length > slice->bytes - bind.offset ||
+                    (past_word && !translated && !slice->backing->imported))
+                    throw std::invalid_argument("invalid GPU buffer binding: index " + std::to_string(bind.index) +
+                        " kind " + (bind.buffer ? "buffer" : "bytes") + " offset " + std::to_string(bind.offset) +
+                        " length " + std::to_string(bind.length) + " size " + std::to_string(slice->bytes));
                 if (program.shader.bindings & bit) {
                     if (slice->backing->read_only && (program.shader.writes & bit))
                         throw std::invalid_argument("shader writes to a read-only import");
@@ -1617,7 +1657,13 @@ struct EngineState {
                         if (program.shader.writes & bit)
                             slice->inline_written = true;
                     }
-                    args[bind.index] = {slice->range().address + bind.offset, bind.length};
+                    if (past_word && translated) {
+                        address -= past_word;
+                        length += past_word;
+                        bind_offsets[bind.index] = past_word;
+                        offset_mask |= bit;
+                    }
+                    args[bind.index] = {address, length};
                     buffers[bind.index] = slice.get();
                     slot.hold(slice, program.shader.writes & bit);
                 }
@@ -1628,21 +1674,32 @@ struct EngineState {
                     accesses.back().slot = bind.index;
             }
         }
-        // An unbound slot the shader reads or writes would dereference no memory: refuse it, as an
-        // Apple GPU faults. A slot whose descriptor size is its only use (unused_bindings) may stay
-        // unbound: it gets a zero page and reports the smallest valid view (one vec4, or the
-        // isam prefix), since a dispatch binding cannot be empty.
+        // An Apple GPU reads zeros from an unbound slot and drops what is written there, and the command
+        // buffer completes (measured on an M5 Pro). The slot gets the smallest valid view (one vec4, or the
+        // isam prefix, since a dispatch binding cannot be empty) of zeros, one of its own where the shader
+        // writes, so that no other slot reads that. An access past it is out of bounds like any other.
         if ((program.shader.blas_slots | program.shader.tlas_slots) & ~bound)
             throw std::invalid_argument("a shader acceleration structure binding is missing");
         if (const uint32_t missing = program.shader.bindings & ~bound) {
-            if (missing & ~program.shader.unused_bindings)
-                throw std::invalid_argument("a shader buffer binding is missing");
-            auto zero = arena->allocate(4096);
-            std::memset(zero->data(), 0, 4096);
+            if ((missing & ~program.shader.unused_bindings) && !validating)
+                driver_stats::note_zero_read(driver_stats::ZeroRead::kernel_buffer);
+            constexpr size_t shared = 4096;
+            const auto view = [&](unsigned i) { return std::max<uint64_t>(16, 4 * program.shader.isam_prefix_words[i]); };
+            const auto room = [&](unsigned i) { return (view(i) + 63) & ~uint64_t(63); };
+            size_t bytes = shared;
+            for (unsigned i = 0; i < args.size(); ++i)
+                if (missing & program.shader.writes & (1u << i))
+                    bytes += room(i);
+            auto zero = arena->allocate(bytes);
+            std::memset(zero->data(), 0, bytes);
             slot.hold(zero, program.shader.writes & missing);
+            size_t own = shared;
             for (unsigned i = 0; i < args.size(); ++i) {
                 if (missing & (1u << i)) {
-                    args[i] = {zero->range().address, std::max<uint64_t>(16, 4 * program.shader.isam_prefix_words[i])};
+                    const bool written = program.shader.writes & (1u << i);
+                    args[i] = {zero->range().address + (written ? own : 0), view(i)};
+                    if (written)
+                        own += room(i);
                     buffers[i] = zero.get();
                 }
             }
@@ -1924,8 +1981,11 @@ struct EngineState {
                 safe_isam &= ~(1u << i);
             }
         }
-        auto selected = safe_isam == program.shader.isam_bindings ? pipeline.program_ :
+        auto selected = offset_mask ? offset_program(program, offset_mask) :
+                        safe_isam == program.shader.isam_bindings ? pipeline.program_ :
                         partial_storage(program, safe_isam);
+        if (offset_mask && !validating)
+            driver_stats::note_bind_offset();
         assert(selected);
         const auto& shader = selected->shader;
         GpuRange scratch{};
@@ -1956,7 +2016,7 @@ struct EngineState {
                             slot.writeback->range(), args, tag,
                             rootRange, indirect_range,
                             {base + air_offset, sizeof(AirData)}, descriptors,
-                            {base + storage_offset, sizeof(ArgumentTable)}, ibo_table, scratch};
+                            {base + storage_offset, sizeof(ArgumentTable)}, ibo_table, scratch, bind_offsets};
         };
         const auto dispatch = packet(*selected, groups);
         if (shader.air_data_dwords) {
@@ -1981,13 +2041,15 @@ struct EngineState {
                     case PIANO_DIRECT_PUSH_EXECUTION_STATUS:
                     case PIANO_DIRECT_PUSH_GUEST_BASE: {
                         const bool status = field.kind == PIANO_DIRECT_PUSH_EXECUTION_STATUS;
-                        const uint64_t address = status ? base + status_offset : args.at(field.index).address;
+                        const uint64_t address = status ? base + status_offset :
+                            args.at(field.index).address + bind_offsets.at(field.index);
                         if (status)
                             std::memset(storage.parameters->data() + status_offset, 0, 32);
                         std::memcpy(air_data.data() + field.offset / 4, &address, sizeof(address));
                         continue;
                     }
-                    case PIANO_DIRECT_PUSH_ZERO:
+                    case PIANO_DIRECT_PUSH_BIND_OFFSET:
+                        value = bind_offsets.at(field.index);
                         break;
                     case PIANO_DIRECT_PUSH_RENDER_AREA:
                         value = uint32_t(resources.bound.render_area.at(field.index));

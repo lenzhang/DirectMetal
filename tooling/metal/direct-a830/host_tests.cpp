@@ -637,13 +637,19 @@ void extent_test(std::span<const uint32_t> spirv)
         run(5, 0, reverse, false); // not referenced
     }
 
-    // An unbound slot whose descriptor size is the shader's only use reads a zero page (one vec4);
-    // an unbound slot the shader reads or writes still refuses (it would dereference no memory).
-    std::vector<std::array<size_t, 8>> sizes;
-    auto sized = make_mock_engine({.context = &sizes, .complete = +[](void* ctx, const MockDispatch& d) {
-        auto& out = static_cast<std::vector<std::array<size_t, 8>>*>(ctx)->emplace_back();
-        for (unsigned j = 0; j < out.size(); ++j)
+    // An unbound slot reads zeros (one vec4) and drops its writes, as on an Apple GPU: no other slot sees them.
+    struct Views {
+        std::vector<std::array<size_t, 8>> sizes;
+        std::array<const std::byte*, 8> starts{};
+    } views;
+    auto& [sizes, starts] = views;
+    auto sized = make_mock_engine({.context = &views, .complete = +[](void* ctx, const MockDispatch& d) {
+        auto& [sizes, starts] = *static_cast<Views*>(ctx);
+        auto& out = sizes.emplace_back();
+        for (unsigned j = 0; j < out.size(); ++j) {
             out[j] = d.arguments[j].bytes.size();
+            starts[j] = d.arguments[j].bytes.data();
+        }
     }});
     const auto sized_program = sized->compile(spirv);
     auto storage = sized->allocate(65536);
@@ -658,8 +664,19 @@ void extent_test(std::span<const uint32_t> spirv)
     };
     REQUIRE(sized->wait(without(4)));
     REQUIRE(sizes.size() == 1 && sizes[0][4] == 16 && sizes[0][1] == 8192);
-    for (unsigned accessed : {0u, 1u, 2u, 7u})
-        expect_error([&] { without(accessed); });
+    const auto counted = driver_stats::zero_reads(driver_stats::ZeroRead::kernel_buffer);
+    for (unsigned accessed : {0u, 1u, 2u, 7u}) {
+        REQUIRE(sized->wait(without(accessed)));
+        REQUIRE(sizes.back()[accessed] == 16 && sizes.back()[accessed ? 0 : 1] == 8192);
+    }
+    REQUIRE(driver_stats::zero_reads(driver_stats::ZeroRead::kernel_buffer) == counted + 4);
+    Engine::Batch none;
+    none.dispatches.push_back({.pipeline = sized_program, .groups = {1, 1, 1}});
+    REQUIRE(sized->wait(sized->submit(none)));
+    for (unsigned i = 0; i < 8; ++i)
+        for (unsigned j = 0; j < 8; ++j)
+            if (i != j && (shader.writes & (1u << i)))
+                REQUIRE(starts[i] && starts[i] != starts[j]);
 }
 
 void guarded_extent_test(std::span<const uint32_t> spirv)
@@ -1412,7 +1429,7 @@ void range_test(std::span<const uint32_t> spirv)
     }
     expect_error([&] { engine.compile(physical_spirv); });
     REQUIRE(engine.wait(engine.dispatch(pipeline, {}, {0, 1, 1}), 0ns));
-    expect_error([&] { engine.dispatch(pipeline, std::span(args).first(2), {1, 1, 1}); });
+    REQUIRE(engine.wait(engine.dispatch(pipeline, std::span(args).first(2), {1, 1, 1}))); // the third reads zeros
     expect_error([&] { engine.dispatch(pipeline, args, {UINT32_MAX, 1, 1}); });
     expect_error([&] { foreign.dispatch(pipeline, args, {1, 1, 1}); });
 
@@ -1425,7 +1442,7 @@ void range_test(std::span<const uint32_t> spirv)
     const auto fence = engine.dispatch(pipeline, args, {1, 1, 1});
     expect_error([&] { foreign.wait(fence); });
     REQUIRE(engine.wait(fence));
-    REQUIRE(engine.queue_stats().submitted == 1);
+    REQUIRE(engine.queue_stats().submitted == 2);
 }
 
 // The registers and the reservation cover what the A830 reaches in each private memory layout. The expected sizes
@@ -1992,8 +2009,17 @@ void air_pm4_test(const char* path)
     Engine engine(Backend::mock);
     auto pipeline = engine.compile_air(std::as_bytes(std::span(bytes)), "matmul_tiled", threads);
     const auto bindings = vector_args(engine, 32 * 1024);
-    expect_error([&] { engine.dispatch(pipeline, std::span(bindings).first(2), {1, 1, 1}); });
+    REQUIRE(engine.wait(engine.dispatch(pipeline, std::span(bindings).first(2), {1, 1, 1})));
     REQUIRE(engine.wait(engine.dispatch(pipeline, bindings, {1, 1, 1})));
+    // The mock takes the offset past the word from the root table: 1 and 2 are no kinds of acceleration structures.
+    const auto counted = driver_stats::bind_offset_dispatches();
+    for (size_t offset : {1, 2, 3}) {
+        auto moved = bindings;
+        for (auto& one : moved)
+            one.offset += offset, one.length -= offset;
+        REQUIRE(engine.wait(engine.dispatch(pipeline, moved, {1, 1, 1})));
+    }
+    REQUIRE(driver_stats::bind_offset_dispatches() == counted + 3);
 }
 
 void air_sparse_bindings_test(const char* path)
@@ -2097,11 +2123,13 @@ void narrow_storage_dispatch(const char* path)
     auto engine = make_mock_engine({.context = &scenario, .complete = +[](void* ctx, const MockDispatch& d) {
         const auto& [sizes, unaligned, alias] = *static_cast<Case*>(ctx);
         for (unsigned i = 0; i < sizes.size(); ++i)
-            REQUIRE(d.arguments[2 * i + 1].bytes.size() == sizes[i]);
+            REQUIRE(d.arguments[2 * i + 1].bytes.size() == sizes[i] + (unaligned && !i)); // from the word on
+        if (unaligned)
+            REQUIRE(reinterpret_cast<uintptr_t>(d.arguments[1].bytes.data()) % 4 == 0);
         if (alias)
             REQUIRE(d.arguments[1].bytes.data() == d.arguments[5].bytes.data());
         const bool byte_isam = sizes[0] >= 4 && sizes[0] % 4 == 0 && !unaligned && !alias;
-        const bool half_isam = sizes[1] >= 4;
+        const bool half_isam = sizes[1] >= 4 && !unaligned;
         REQUIRE(d.ibos.size() == size_t(byte_isam) + size_t(half_isam));
         if (byte_isam)
             REQUIRE(d.ibos.front()[1] == sizes[0]);

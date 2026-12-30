@@ -109,7 +109,7 @@ enum PushKind {
     TextureIntegerChannels,
     TextureAlpha,
     SamplerState,
-    Zero,
+    BindOffset,
     ExecutionStatus,
     GuestBase,
     /// The dispatch's render area: word 0 is the layers a mesh draw's pass renders, word 1 its viewports.
@@ -144,6 +144,7 @@ pub struct AirAbi {
     rt_slots: *const rt::Slot,
     rt_count: usize,
     storage_bindings: [u32; METAL_BUFFER_SLOTS as usize],
+    bind_offsets: u32,
 }
 
 type Consume = unsafe extern "C" fn(
@@ -931,7 +932,7 @@ fn translate(
                 (PushField::DispatchRegion, PushLoc::Push { offset }) => region_offset = offset,
                 (PushField::SlotBindOffset(slot), PushLoc::Push { offset })
                     if slot.index < METAL_BUFFER_SLOTS && storage_bindings[slot.index as usize] != 0 =>
-                    push_words.push(PushWord { offset, kind: PushKind::Zero, index: 0, mask: 0 }),
+                    push_words.push(PushWord { offset, kind: PushKind::BindOffset, index: slot.index, mask: u32::MAX }),
                 (PushField::TextureLevels(slot), PushLoc::Push { offset }) =>
                     push_words.push(PushWord { offset, kind: PushKind::TextureLevels, index: slot.index, mask: u32::MAX }),
                 (PushField::TextureIntegerChannels(slot), PushLoc::Push { offset }) =>
@@ -1027,6 +1028,7 @@ fn translate(
         rt_slots: rt_slots.as_ptr(),
         rt_count: rt_slots.len(),
         storage_bindings,
+        bind_offsets: 0,
     };
     Ok(consume(&pipeline.stage.spirv, &entry, &abi))
 }

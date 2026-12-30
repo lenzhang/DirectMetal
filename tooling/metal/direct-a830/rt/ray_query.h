@@ -16,6 +16,9 @@ extern "C" {
 /* RootTable has 32-byte entries. Metal buffer slots start after null and sink. */
 enum { PIANO_ROOT_ENTRY_BYTES = 32, PIANO_ROOT_FIRST_SLOT = 2 };
 enum { PIANO_RT_BLAS = 1, PIANO_RT_TLAS = 2 };
+/* The last word of a slot's entry: the byte offset past the range's first word (piano_direct_air_abi::bind_offsets), or the
+ * kind of an acceleration structure from this bit on. Shaders read the offset only. */
+enum { PIANO_ROOT_KIND_SHIFT = 32 };
 
 bool tu_nir_lower_ray_queries(struct nir_shader *nir);
 bool piano_direct_lower_ray_queries(struct nir_shader *nir,

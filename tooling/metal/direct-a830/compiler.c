@@ -1005,12 +1005,19 @@ lower_static_root_load(nir_builder *b, nir_intrinsic_instr *intr, void *state)
    return true;
 }
 
-/* pack_roots writes zero to the kind field of every ordinary buffer.
- * The validated per-slot length also has zero high bits. Only direct
- * slots qualify, never the merged resident ranges following them. */
+struct buffer_kind_fold {
+   bool narrow;
+   uint32_t bind_offsets;
+};
+
+/* pack_roots writes zero to the kind field of every ordinary buffer but
+ * those of bind_offsets, whose bytes past a word it holds. The validated
+ * per-slot length also has zero high bits. Only direct slots qualify,
+ * never the merged resident ranges following them. */
 static bool
-fold_buffer_kind(nir_builder *b, nir_intrinsic_instr *intr, void *narrow)
+fold_buffer_kind(nir_builder *b, nir_intrinsic_instr *intr, void *state)
 {
+   const struct buffer_kind_fold *fold = state;
    uint32_t byte;
    if (intr->intrinsic != nir_intrinsic_load_ubo || intr->def.bit_size != 32 ||
        !air_literal(intr->src[0].ssa, PIANO_DIRECT_AIR_ROOT_UBO) ||
@@ -1021,7 +1028,9 @@ fold_buffer_kind(nir_builder *b, nir_intrinsic_instr *intr, void *narrow)
    for (unsigned i = 0; i < intr->def.num_components; ++i) {
       unsigned field = byte + i * 4;
       unsigned slot = field / PIANO_ROOT_ENTRY_BYTES - PIANO_ROOT_FIRST_SLOT;
-      if (slot < PIANO_DIRECT_BINDINGS && field % PIANO_ROOT_ENTRY_BYTES >= (narrow ? 20 : 24))
+      unsigned at = field % PIANO_ROOT_ENTRY_BYTES;
+      if (slot < PIANO_DIRECT_BINDINGS && at >= (fold->narrow ? 20 : 24) &&
+          (at != 24 || !(fold->bind_offsets & (1u << slot))))
          value = nir_vector_insert_imm(b, value, nir_imm_int(b, 0), i);
    }
    if (value == &intr->def)
@@ -1626,6 +1635,7 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
    NIR_PASS(_, nir, direct_global_ignore_read_only);
    loops->taken = take_asked_loops(nir, loops);
 
+   const uint32_t bind_offsets = abi ? abi->bind_offsets : 0;
    struct storage_lowering lowering = {
       .arguments = { .idx = PIANO_DIRECT_ARGUMENT_UBO },
       .air_storage = { .idx = PIANO_DIRECT_AIR_STORAGE_UBO },
@@ -1674,7 +1684,9 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
             lowering.push_word_mask |= 3u << (byte / 4);
          }
          lowering.push_word_mask |= 1u << (byte / 4);
-         if (abi->push_words[i].kind == PIANO_DIRECT_PUSH_ZERO)
+         if (abi->push_words[i].kind == PIANO_DIRECT_PUSH_BIND_OFFSET &&
+             (abi->push_words[i].index >= PIANO_DIRECT_BINDINGS ||
+              !(bind_offsets & (1u << abi->push_words[i].index))))
             lowering.zero_push_word_mask |= 1u << (byte / 4);
       }
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
@@ -1731,7 +1743,8 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
          fprintf(stderr, "direct-gemm: %s kept the translated shader: buffer interface (bindings %08x writes %08x "
                  "descriptors %zu rt %zu blob %zu)\n", metal_entry, abi->bindings, abi->writes,
                  abi->descriptor_count, abi->rt_count, abi->blob_bytes);
-      if (metal_entry && piano_direct_mps_gemm_enabled() && abi && gemm_interface(abi) &&
+      /* The replacement addresses whole words from each slot's base. */
+      if (metal_entry && piano_direct_mps_gemm_enabled() && abi && !bind_offsets && gemm_interface(abi) &&
           piano_direct_mps_gemm_entry(metal_entry)) {
          struct piano_gemm_config gemm;
          char reason[GP_REASON] = "unrecognised access form";
@@ -1766,7 +1779,8 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
           nir_shader_intrinsics_pass(nir, share_air_parameters, nir_metadata_control_flow, &params))
          NIR_PASS(_, nir, nir_opt_dce);
       storage_intervals(nir, &out->intervals, &lowering.opaque, abi != NULL,
-                        physical && !lowering.arguments.size && lowering.air_roots.size && !abi->rt_count,
+                        physical && !lowering.arguments.size && lowering.air_roots.size && !abi->rt_count &&
+                           !bind_offsets, /* its proof takes the last field of a root entry for zero */
                         lowering.writes);
       nir_shader_intrinsics_pass(nir, lower_storage_access, nir_metadata_none, &lowering);
       nir_shader_intrinsics_pass(nir, lower_storage_size, nir_metadata_control_flow, &lowering);
@@ -2114,7 +2128,8 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
    if (abi && nir->info.shared_size && lowering.isam_bindings && share_tile_outputs(nir)) {
       pass_mask |= UINT64_C(1) << PASS_SHARE_TILE_OUTPUTS;
       if (!abi->rt_count &&
-          nir_shader_intrinsics_pass(nir, fold_buffer_kind, nir_metadata_control_flow, NULL))
+          nir_shader_intrinsics_pass(nir, fold_buffer_kind, nir_metadata_control_flow,
+                                     &(struct buffer_kind_fold){ .bind_offsets = bind_offsets }))
          pass_mask |= UINT64_C(1) << PASS_FOLD_BUFFER_KIND;
       struct ir3_optimize_options opt = {0};
       ir3_optimize_loop(compiler, &opt, nir);
@@ -2122,7 +2137,8 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
    /* Keep the tuned schedules for vote tiles and register/shared splits. */
    if (abi && !abi->rt_count && !compaction && lowering.air_roots.size &&
        (!nir->info.shared_size || (nir->info.uses_control_barrier && !plan.count)) &&
-       nir_shader_intrinsics_pass(nir, fold_buffer_kind, nir_metadata_control_flow, &lowering)) {
+       nir_shader_intrinsics_pass(nir, fold_buffer_kind, nir_metadata_control_flow,
+                                  &(struct buffer_kind_fold){ .narrow = true, .bind_offsets = bind_offsets })) {
       pass_mask |= UINT64_C(1) << PASS_FOLD_BUFFER_KIND;
       struct ir3_optimize_options opt = {0};
       ir3_optimize_loop(compiler, &opt, nir);
@@ -2155,7 +2171,7 @@ compile_grid_partition(uint32_t chip_id, uint64_t uche_trap,
       }
    }
    if (abi && !abi->rt_count && !nir->info.shared_size &&
-       vector_copy(nir, lowering.isam_bindings, lowering.writes, wave)) {
+       !bind_offsets && vector_copy(nir, lowering.isam_bindings, lowering.writes, wave)) {
       pass_mask |= UINT64_C(1) << PASS_VECTOR_COPY;
       struct ir3_optimize_options opt = {0};
       ir3_optimize_loop(compiler, &opt, nir);

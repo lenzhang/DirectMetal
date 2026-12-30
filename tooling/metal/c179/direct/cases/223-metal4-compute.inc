@@ -233,8 +233,8 @@ static void dm223(id<MTLDevice> device, char** argv)
         for (int i = 0; i < 1000 && weak; ++i)
             usleep(1000);
         require(!weak, "dm223 the commit gives the buffer back");
-        // The table still has the dead address, and gets the dead texture: one report each, and the kernel, which needs
-        // the buffer, does not run on stale memory: Metal 3 with nothing bound there.
+        // The table still has the dead address, and gets the dead texture: one report each, and the kernel adds
+        // the zeros of a slot with nothing bound, as in Metal 3, not the 2 of the stale memory.
         [bindings setTexture:image atIndex:0];
         model.dispatches.clear();
         [buffer beginCommandBufferWithAllocator:allocator];
@@ -244,9 +244,8 @@ static void dm223(id<MTLDevice> device, char** argv)
         [encoder dispatchThreadgroups:one threadsPerThreadgroup:one];
         [encoder endEncoding];
         [buffer endCommandBuffer];
-        const auto dead = commit(queue, {buffer});
-        require([dead.error.localizedDescription containsString:@"binding is missing"] && model.dispatches.empty() &&
-                failures() >= failed + 2 && ((uint32_t*)result.contents)[0] == 2, "dm223 dead names bind nothing and are reported");
+        ok(commit(queue, {buffer}), "a dispatch with dead names in its table");
+        require(model.dispatches.size() == 1 && failures() == failed + 2 && ((uint32_t*)result.contents)[0] == 2, "dm223 dead names bind nothing and are reported");
         [bindings setTexture:MTLResourceID{} atIndex:0];
         [bindings setAddress:0 atIndex:1];
         // Past the table's end: reported, and the table is as it was.

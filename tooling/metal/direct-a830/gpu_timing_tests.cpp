@@ -286,7 +286,7 @@ static void logical_endpoints(std::span<const uint32_t> spirv)
     CHECK(!timing::timestamps(hole));
 
     auto invalid = a;
-    invalid.bindings.clear();
+    invalid.bindings.front().length = 0;
     bool rejected = false;
     try {
         timing::submit(engine, std::span(&invalid, 1), {}, 0);

@@ -425,9 +425,10 @@ RootTable pack_roots(const Dispatch& d)
             continue;
         const auto range = d.arguments[i];
         const uint32_t bit = 1u << i;
-        const unsigned kind = d.shader.blas_slots & bit ? PIANO_RT_BLAS :
+        const uint64_t kind = d.shader.blas_slots & bit ? PIANO_RT_BLAS :
                               d.shader.tlas_slots & bit ? PIANO_RT_TLAS : 0;
-        table.entries[PIANO_ROOT_FIRST_SLOT + i] = {range.address, range.address, range.bytes, kind};
+        table.entries[PIANO_ROOT_FIRST_SLOT + i] = {range.address, range.address, range.bytes,
+                                                    kind << PIANO_ROOT_KIND_SHIFT | d.bind_offsets[i]};
         // Keep BVH storage outside Metal's writable buffer-address lookup.
         if (!kind)
             resident[count++] = range;

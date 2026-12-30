@@ -11,7 +11,7 @@ extern "C" {
 
 /* The messages of DirectTargetCodec.hpp. Beside it every message carries PIANO_DIRECT_BUILD_TAG, so that a client
  * and a plugin of two builds never read each other's binding or machine code. */
-enum { PIANO_TARGET_MAGIC = 0x54445031 /* "1PDT" */, PIANO_TARGET_VERSION = 1 };
+enum { PIANO_TARGET_MAGIC = 0x54445031 /* "1PDT" */, PIANO_TARGET_VERSION = 2 };
 
 /* One compiled variant of a PIANO_DIRECT_DUMP_ISA run: the text of its files and its index row. */
 struct piano_target_capture {

@@ -277,6 +277,7 @@ inline void put_abi(Writer& out, const piano_direct_air_abi& abi)
     out.put(std::array{abi.bindings, abi.writes, abi.root_offset, abi.region_offset, abi.threadgroup_mask,
                        abi.static_threadgroup_bytes, abi.blob_binding});
     out.put(abi.storage_bindings);
+    out.put(abi.bind_offsets);
     out.array(abi.specs, abi.spec_count);
     out.array(abi.descriptors, abi.descriptor_count);
     out.array(abi.push_words, abi.push_word_count);
@@ -289,6 +290,7 @@ struct Abi {
     {
         const auto fields = in.get<std::array<uint32_t, 7>>();
         const auto storage = in.get<std::array<uint32_t, PIANO_DIRECT_BINDINGS>>();
+        const auto offsets = in.get<uint32_t>();
         specs = in.array<piano_direct_spec>();
         descriptors = in.array<piano_direct_descriptor>();
         push = in.array<piano_direct_push_word>();
@@ -298,6 +300,7 @@ struct Abi {
                blob.data(), blob.size(), specs.data(), specs.size(), descriptors.data(), descriptors.size(),
                push.data(), push.size(), slots.data(), slots.size(), {}};
         std::copy(storage.begin(), storage.end(), abi.storage_bindings);
+        abi.bind_offsets = offsets;
     }
     Abi(const Abi&) = delete;
     Abi& operator=(const Abi&) = delete;

@@ -59,6 +59,7 @@ struct Dispatch {
     GpuRange storage{};
     GpuRange ibo_table{};
     GpuRange private_memory{};
+    std::array<uint8_t, PIANO_DIRECT_BINDINGS> bind_offsets{}; // piano_direct_air_abi::bind_offsets
 };
 
 struct PrivateMemoryLayout {

@@ -370,6 +370,7 @@ std::optional<DirectShaderKey> make(const DirectShaderKeyInput& input)
         put_rt_slot(material, slot);
     for (const uint32_t binding : input.storage_bindings)
         put_u32(material, binding);
+    put_u32(material, input.bind_offsets);
 
     DirectShaderKey key;
     const format::Digest digest = format::sha256(material.data(), material.size());
@@ -442,6 +443,7 @@ void test_key_identity()
         {"rt_slots", [](piano_direct_air_abi& a) { a.rt_slots = nullptr; }},
         {"rt_count", [](piano_direct_air_abi& a) { a.rt_count = 0; }},
         {"storage_bindings", [](piano_direct_air_abi& a) { a.storage_bindings[7] = 8; }},
+        {"bind_offsets", [](piano_direct_air_abi& a) { a.bind_offsets = 1; }},
     };
     for (const auto& [name, damage] : members) {
         context = std::string("set_air_abi left out ") + name + ": ";
@@ -640,6 +642,9 @@ void test_key_sensitivity()
     distinct(changed);
     changed = base;
     changed.blob = air;
+    distinct(changed);
+    changed = base;
+    changed.bind_offsets = 1;
     distinct(changed);
     // Each list without its elements, then every member of each element.
     changed = base;

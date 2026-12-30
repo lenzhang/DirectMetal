@@ -33,6 +33,8 @@ struct kernel {
    uint32_t subgroup, views;
    uint32_t sampler[MODEL_HEAP];
    int slot[MODEL_HEAP];
+   uint32_t offsets; /* piano_direct_air_abi::bind_offsets, and the push word of each slot's */
+   int offset_word[PIANO_DIRECT_BINDINGS];
 };
 
 static int
@@ -58,6 +60,12 @@ compile_kernel(void *context, const uint32_t *words, size_t count, const char *e
          specs[i].value = piano_direct_sampler_state(k->bound, specs[i].mask);
    }
    specialized.specs = specs;
+   specialized.bind_offsets = k->offsets;
+   for (unsigned i = 0; i < PIANO_DIRECT_BINDINGS; ++i)
+      k->offset_word[i] = -1;
+   for (size_t i = 0; i < abi->push_word_count; ++i)
+      if (abi->push_words[i].kind == PIANO_DIRECT_PUSH_BIND_OFFSET)
+         k->offset_word[abi->push_words[i].index] = abi->push_words[i].offset / 4;
    struct piano_direct_shader shader;
    const char *error = NULL;
    if (piano_direct_compile_grid_partition(PIANO_GPU_CHIP_ID, 0x1fffffffff000ull, words, count, entry, &specialized, k->isam,
@@ -72,10 +80,10 @@ compile_kernel(void *context, const uint32_t *words, size_t count, const char *e
 }
 
 static struct kernel
-build(const char *path, const char *entry, const uint32_t local[3], uint32_t isam, uint32_t bound,
-      const struct piano_direct_function_constant *constants, size_t constant_count)
+build_at(const char *path, const char *entry, const uint32_t local[3], uint32_t isam, uint32_t bound,
+         const struct piano_direct_function_constant *constants, size_t constant_count, uint32_t offsets)
 {
-   struct kernel k = {.isam = isam, .bound = bound};
+   struct kernel k = {.isam = isam, .bound = bound, .offsets = offsets};
    FILE *file = fopen(path, "rb");
    CHECK(file && !fseek(file, 0, SEEK_END));
    const long size = ftell(file);
@@ -93,6 +101,13 @@ build(const char *path, const char *entry, const uint32_t local[3], uint32_t isa
    free(bytes);
    CHECK(received);
    return k;
+}
+
+static struct kernel
+build(const char *path, const char *entry, const uint32_t local[3], uint32_t isam, uint32_t bound,
+      const struct piano_direct_function_constant *constants, size_t constant_count)
+{
+   return build_at(path, entry, local, isam, bound, constants, constant_count, 0);
 }
 
 /* W-223, fault 1. Four biases of four halves in a buffer of just their 32
@@ -469,6 +484,76 @@ adjacent_halves(const char *path)
    return wrong;
 }
 
+/* W-418: buffers bound past a word's first byte, as the engine passes them: the range from the word on, and the
+ * bytes left over in the slot's push word or root entry. Every slot in turn and all together, with guards around
+ * each buffer. A 16-bit vector is bound at even offsets only. */
+static unsigned
+bind_offsets(const char *path)
+{
+   enum { THREADS = 8, ROOM = 96, SLOTS = 8 };
+   static struct model m;
+   static const uint8_t width[SLOTS] = {1, 2, 2, 4, 1, 2, 2, 4}, size[SLOTS] = {1, 2, 8, 4, 1, 2, 8, 4};
+   const uint32_t local[3] = {THREADS, 1, 1};
+   unsigned wrong = 0, physical = 0, descriptors = 0;
+   for (unsigned kind = 0; kind < 2; ++kind) {
+      const unsigned slots = kind ? 5 : SLOTS;
+      for (unsigned only = 0; only <= slots; ++only) {
+         const uint32_t live = only < slots ? 1u << only : (1u << slots) - 1;
+         const struct kernel k = build_at(path, kind ? "offset_updates" : "offset_copies", local, 0, 0, NULL, 0, live);
+         for (unsigned past = 0; past < 4; ++past) {
+            uint8_t bytes[SLOTS][ROOM], want[SLOTS][ROOM];
+            unsigned at[SLOTS], step[SLOTS], lane[SLOTS];
+            model_begin(&m, received, k.subgroup, k.views);
+            for (unsigned s = 0; s < slots; ++s) {
+               step[s] = kind && s == 4 ? 4 : size[s];
+               lane[s] = kind && s == 4 ? 4 : width[s];
+               at[s] = live & (1u << s) ? past & (step[s] == 8 ? ~1u : ~0u) : 0;
+               for (unsigned i = 0; i < ROOM; ++i)
+                  bytes[s][i] = 7 + 37 * i + 11 * s;
+               memcpy(want[s], bytes[s], ROOM);
+               /* The words from byte 8 on, the last of them the one the last element ends in. */
+               const uint32_t length = ALIGN_POT(at[s] + THREADS * step[s], 4);
+               model_buffer(&m, s, bytes[s] + 8, length);
+               m.root[PIANO_ROOT_FIRST_SLOT + s][3] = at[s];
+               if (k.offset_word[s] >= 0)
+                  m.air[k.offset_word[s]] = at[s];
+               if (live & (1u << s))
+                  k.offset_word[s] >= 0 ? ++descriptors : ++physical;
+            }
+            for (unsigned i = 0; i < THREADS; ++i) {
+               for (unsigned s = kind ? 0 : 4; s < slots; ++s) {
+                  for (unsigned b = 0; b < step[s]; b += lane[s]) {
+                     uint8_t *to = want[s] + 8 + ((at[s] + i * step[s] + b) & ~(lane[s] - 1));
+                     if (!kind) {
+                        memcpy(to, bytes[s - 4] + 8 + ((at[s - 4] + i * step[s] + b) & ~(lane[s] - 1)), lane[s]);
+                        continue;
+                     }
+                     uint32_t value = 0;
+                     memcpy(&value, to, lane[s]);
+                     ++value;
+                     memcpy(to, &value, lane[s]);
+                  }
+               }
+            }
+            model_group(&m, 0, 0, 0);
+            model_end(&m);
+            for (unsigned s = 0; s < slots; ++s) {
+               for (unsigned i = 0; i < ROOM; ++i) {
+                  if (bytes[s][i] == want[s][i])
+                     continue;
+                  fprintf(stderr, "bind-offsets: %s, live %#x, %u past a word: slot %u byte %u is %02x, not %02x\n",
+                          kind ? "updates" : "copies", live, at[s], s, i, bytes[s][i], want[s][i]);
+                  ++wrong;
+                  break;
+               }
+            }
+         }
+      }
+   }
+   CHECK(physical && descriptors);
+   return wrong;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -477,6 +562,7 @@ main(int argc, char **argv)
    const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) :
                           !strcmp(argv[1], "tile-fields") ? tile_fields(argv[2]) :
                           !strcmp(argv[1], "buffer-turns") ? buffer_turns(argv[2]) :
+                          !strcmp(argv[1], "bind-offsets") ? bind_offsets(argv[2]) :
                           !strcmp(argv[1], "adjacent-halves") ? adjacent_halves(argv[2]) : pixel_reads(argv[2]);
    ralloc_free(received);
    glsl_type_singleton_decref();

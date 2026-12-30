@@ -75,6 +75,7 @@ struct DirectShaderKeyInput {
     std::span<const piano_direct_push_word> push_words;
     std::span<const piano_direct_rt_slot> rt_slots;
     std::array<uint32_t, PIANO_DIRECT_BINDINGS> storage_bindings{};
+    uint32_t bind_offsets = 0;
 };
 
 struct DirectShaderKey {

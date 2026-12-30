@@ -273,6 +273,7 @@ std::optional<DirectShaderKey> make_direct_shader_key(const DirectShaderKeyInput
         out.put_rt_slot(slot);
     for (const uint32_t binding : input.storage_bindings)
         out.put_u32(binding);
+    out.put_u32(input.bind_offsets);
 
     DirectShaderKey key;
     format::Digest digest{};
@@ -400,6 +401,7 @@ void set_air_abi(DirectShaderKeyInput& input, const piano_direct_air_abi& abi)
     input.push_words = array(abi.push_words, abi.push_word_count);
     input.rt_slots = array(abi.rt_slots, abi.rt_count);
     std::ranges::copy(abi.storage_bindings, input.storage_bindings.begin());
+    input.bind_offsets = abi.bind_offsets;
 }
 
 std::string to_string(const DirectShaderKey& key)

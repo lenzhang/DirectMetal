@@ -108,7 +108,7 @@ enum piano_direct_push_kind {
    PIANO_DIRECT_PUSH_TEXTURE_INTEGER_CHANNELS,
    PIANO_DIRECT_PUSH_TEXTURE_ALPHA,
    PIANO_DIRECT_PUSH_SAMPLER_STATE,
-   PIANO_DIRECT_PUSH_ZERO,
+   PIANO_DIRECT_PUSH_BIND_OFFSET, /* of slot `index`: zero in a shader without bind_offsets for it */
    PIANO_DIRECT_PUSH_EXECUTION_STATUS,
    PIANO_DIRECT_PUSH_GUEST_BASE,
    PIANO_DIRECT_PUSH_RENDER_AREA, /* index 0: the layers of a mesh draw's pass; 1: its viewports */
@@ -148,6 +148,11 @@ struct piano_direct_air_abi {
    size_t rt_count;
    /* Indexed by Metal slot. Zero means physical, otherwise SPIR-V binding + 1. */
    uint32_t storage_bindings[PIANO_DIRECT_BINDINGS];
+   /* The slots a dispatch may bind at an address that is no multiple of four. Their range starts at
+    * the word below, and the shader adds the one to three bytes left over: a push word of a
+    * descriptor slot, the last field of a physical slot's root entry. Both are zero, and compiled as
+    * zero, for every other slot. The translator leaves this zero; the engine asks for the variant. */
+   uint32_t bind_offsets;
 };
 
 /* A bounded postorder expression graph. References are one-based. Zero

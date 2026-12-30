@@ -290,11 +290,13 @@ static unsigned directStatsLines(DirectStatsSink sink, void* context) noexcept
         line.append(" implied_twin=%llu implied_memory=%llu implied_set=%llu implied_queue_set=%llu implied_surface=%llu"
                     " unreachable_kernel=%llu unreachable_draw=%llu unreachable_surface=%llu unreachable_sibling=%llu empty=%llu unread=%llu"
                     " unbound_kernel_texture=%llu unbound_draw_texture=%llu unbound_draw_buffer=%llu"
+                    " unbound_kernel_buffer=%llu offset_kernel_buffer=%llu"
                     " arguments_dropped=%llu mipmaps_skipped=%llu",
                     get(r.impliedTwin), get(r.impliedMemory), get(r.impliedSet), get(r.impliedQueueSet), get(r.impliedSurface),
                     get(r.unreachableKernel), get(r.unreachableDraw), get(r.unreachableSurface), get(r.unreachableSibling), get(r.empty), get(r.unread),
                     U(estats::zero_reads(estats::ZeroRead::kernel_texture)), U(estats::zero_reads(estats::ZeroRead::draw_texture)),
-                    U(estats::zero_reads(estats::ZeroRead::draw_buffer)), get(r.argumentsDropped), get(r.mipmapsSkipped));
+                    U(estats::zero_reads(estats::ZeroRead::draw_buffer)), U(estats::zero_reads(estats::ZeroRead::kernel_buffer)),
+                    U(estats::bind_offset_dispatches()), get(r.argumentsDropped), get(r.mipmapsSkipped));
     });
     const unsigned groupLines = lines;
     emit("end", [&](dstats::StatsLine& line) { line.append(" lines=%u truncated=%u", groupLines, unsigned(truncated)); });
