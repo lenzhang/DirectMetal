@@ -2289,7 +2289,9 @@ static Class directBaseClass(id self)
 }
 - (NSUInteger)maxThreadgroupMemoryLength { return gDirectDeviceState->backend->compute->max_threadgroup_memory_length(); }
 - (NSUInteger)maxComputeThreadgroupMemory { return self.maxThreadgroupMemoryLength; }
-- (NSUInteger)gpuCoreCount { return 8; }
+// The shader processors: Mesa's freedreno_devices.py gives the Adreno 830 six CCUs, one SP each. On Apple's devices this is the
+// accelerator's "gpu-core-count" (20 and 20 on an M5 Pro); PianoA830 publishes the same 6 (NativeAdrenoGpuCoreCount).
+- (NSUInteger)gpuCoreCount { return 6; }
 - (NSUInteger)maxBufferLength
 {
     return render::unwrap(gDirectDeviceState->backend->render).max_buffer_length();

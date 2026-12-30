@@ -2255,7 +2255,6 @@ static std::optional<tex::ComponentMapping> directSwizzle(MTLTextureSwizzleChann
     return mapping;
 }
 static constexpr MTLTextureUsage directDefaultTextureUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-                                                            MTLTextureUsageShaderAtomic |
                                                             MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
 
 // Exported by IOSurface and Metal, in none of their headers: how a surface was made, and what Metal adds to that.
@@ -2310,6 +2309,7 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
 // A descriptor left at MTLTextureUsageUnknown is answered by the system's texture with all four
 // usages (measured on the system device, 2026-12-19: 0x17 for a plain, an IOSurface and a Core
 // Animation drawable texture; an explicit usage is answered as given, a view answers its parent's).
+// ShaderAtomic is not among them, though a shader's atomics on such a texture work here.
 // Core Animation makes every CAMetalLayer drawable of a layer with framebufferOnly NO that way
 // (`newTextureWithDescriptor:iosurface:plane:`, usage Unknown, private isDrawable), and Core Image
 // reads the texture's usage before it renders: `-[CIRenderDestination initWithMTLTexture:commandBuffer:]`

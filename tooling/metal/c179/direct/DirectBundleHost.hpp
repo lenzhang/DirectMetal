@@ -169,6 +169,8 @@ extern "C" unsigned piano_phase3_host_display_hold_requests();
 extern "C" void piano_phase3_host_admit_surface(uint32_t surfaceID, unsigned lane);
 extern "C" void piano_phase3_host_end_scanout(unsigned lane);
 extern "C" void piano_phase3_host_foreign_write(uint32_t surfaceID);
+// How often submitted jobs moved the surface's seed (IOSurfaceGetSeed), by the kernel's rule: once for each job that names a write of it.
+extern "C" unsigned piano_phase3_host_surface_seed_moves(uint32_t surfaceID);
 // Whether the kernel knows shown surfaces (NGP_METHOD_SURFACE_SHOWN). false: a kernel from before W-220, which answers Unsupported.
 extern "C" void piano_phase3_host_knows_shown_surfaces(bool);
 // The shown-surface requests that reached the kernel.

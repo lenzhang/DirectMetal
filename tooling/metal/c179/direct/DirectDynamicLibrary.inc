@@ -47,6 +47,11 @@ static NSData* directCompileLibrary(id<MTLDevice> device, NSString* source, MTLC
     // The source compiler fragment (DirectSourceCompiler.inc) is cut from the unpatched adapter, before the frontend
     // series runs, so its compileArguments forwards none of the SPI options below. The Direct device appends them
     // itself, after its own arguments, so the caller's choice wins (as with clang).
+    // Metal compiles a source without options as with new ones: in the language version MTLCompileOptions starts with, which goes by
+    // the app's deployment target (4.1 for macOS 27.2, 4.0 for 14.0, measured). compileArguments has 3.1 for nil and refuses what an
+    // app wrote for a later one.
+    if (!options)
+        options = [MTLCompileOptions new];
     NSString* arguments = compileArguments(options);
     if (options.libraryType == MTLLibraryTypeDynamic) {
         if (!options.installName.length) {

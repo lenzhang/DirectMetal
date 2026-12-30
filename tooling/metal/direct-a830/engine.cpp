@@ -2474,6 +2474,19 @@ struct EngineState {
         pins.clear();
         slot.fence = completion;
 
+        // No complete manifest: a store through an argument buffer or a sampled image's metadata is not proven either way, and
+        // the kernel keeps a CPU lock of every pinned surface waiting. The stores the shaders do have are named: they move the
+        // surface's seed (IOSurfaceGetSeed), as Apple's driver does for a command buffer that writes. A read must not.
+        for (const auto& held : slot.held) {
+            const auto& backing = *held.slice->backing;
+            const auto named = std::span(request.accesses).first(request.access_count);
+            if (!held.stored || !backing.handle || backing.read_only || named.size() == std::size(request.accesses) ||
+                std::ranges::find(named, backing.handle, &NativeAdrenoAbiSubmitAccess::handle) != named.end())
+                continue;
+            request.accesses[request.access_count++] = {backing.handle, 0,
+                uint32_t((backing.range.bytes + 4095) >> 12) | NativeAdrenoAccessFlagWrite, 0};
+        }
+
         ImportSync published;
         for (const auto& access : slot.imports) {
             bool already_in_flight = false;

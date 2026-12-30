@@ -111,6 +111,8 @@ NativeAdrenoAbiProgress progressPage{.generation = 1};
 // last submitted job that writes each surface.
 [[clang::no_destroy]] std::map<uint64_t, uint64_t> boSurface;
 [[clang::no_destroy]] std::map<uint64_t, uint64_t> surfaceWriter;
+// How often a submitted job's named write moved a surface's seed, and the fence of the job that did last.
+[[clang::no_destroy]] std::map<uint64_t, std::pair<unsigned, uint64_t>> surfaceSeed;
 // The display's own surfaces, by the kernel's code: each imported surface's part (NativeAdrenoSurfaceSync's record of it).
 NativeAdrenoScanout scanoutChains;
 [[clang::no_destroy]] std::map<uint64_t, NativeAdrenoScanoutUse> scanoutUses;
@@ -143,7 +145,7 @@ bool dmEnabled, dmLossAllowed, dmLost, dmVmLoss, dmFull;
 alignas(16384) std::array<std::byte, scanoutWidth * scanoutHeight * 4> scanout;
 
 // As NativeAdrenoUserClient::noteSurfaces: a complete manifest names the job's writes, any other
-// job writes every import it pins.
+// job may write every import it pins. A write the job names moves the surface's seed, once for the job.
 void noteSurfaceWrites(const NativeAdrenoSubmitCommands& commands, std::span<const uint64_t> pins, uint64_t fence)
 {
     if (boSurface.empty())
@@ -154,6 +156,15 @@ void noteSurfaceWrites(const NativeAdrenoSubmitCommands& commands, std::span<con
             scanoutChains.wrote(scanoutUses[found->second], true);
         }
     };
+    for (unsigned i = 0; i < commands.access_count; ++i) {
+        if (!(commands.accesses[i].pages_and_flags & NativeAdrenoAccessFlagWrite))
+            continue;
+        if (const auto found = boSurface.find(commands.accesses[i].handle); found != boSurface.end())
+            if (auto& [moves, job] = surfaceSeed[found->second]; job != fence) {
+                ++moves;
+                job = fence;
+            }
+    }
     if (commands.manifest_flags & NativeAdrenoManifestFlagComplete) {
         for (unsigned i = 0; i < commands.access_count; ++i)
             if (commands.accesses[i].pages_and_flags & NativeAdrenoAccessFlagWrite)
@@ -1740,6 +1751,13 @@ bool piano_phase3_host_wait_for_fence()
     return fenceGate.wait_for(lock, std::chrono::seconds(5), [] {
         return fenceWaiting || (stats.retireWaiters && retireWaitReturn == kIOReturnSuccess);
     });
+}
+
+unsigned piano_phase3_host_surface_seed_moves(uint32_t surfaceID)
+{
+    std::lock_guard lock(mutex);
+    const auto found = surfaceSeed.find(surfaceID);
+    return found == surfaceSeed.end() ? 0 : found->second.first;
 }
 
 // IOSurfaceLock of any image in this process, as the kernel answers it for any process: it waits
