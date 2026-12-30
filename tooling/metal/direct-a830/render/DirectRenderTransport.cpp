@@ -2974,6 +2974,74 @@ void Device::drain_if_accessed(const Allocation* target, bool writes_only, unsig
         check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
 }
 
+void Device::wait_if_accessed(const Allocation* target, bool writes_only, unsigned site,
+                              std::unique_lock<std::mutex>& order, std::vector<PendingSubmission>& retired)
+{
+    std::vector<std::pair<std::shared_ptr<Commands>, size_t>> jobs;
+    uint64_t fence = 0, wire_queue = 0;
+    if (target) {
+        std::lock_guard guard(queue);
+        const auto uses = [&](const PendingSubmission& entry) { return entry_uses(entry, target, writes_only); };
+        if (std::ranges::any_of(batch, uses))
+            flush_batch_locked(retired);
+        if (lost && !pending.empty())
+            throw std::runtime_error("PianoA830 render queue is lost");
+        for (const auto& entry : pending)
+            if (uses(entry)) {
+                jobs.emplace_back(entry.commands, entry.chunk);
+                fence = entry.fence;
+                wire_queue = entry.commands->chunks[entry.chunk].wire.queue;
+            }
+    }
+    order.unlock();
+    retired.clear();
+    if (jobs.empty())
+        return;
+
+    IOReturn observed = kIOReturnSuccess;
+    const bool published = memory->completed(wire_queue, fence);
+    if (!published) {
+        try {
+            observed = memory->transport->send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, wait_ns});
+        } catch (...) {
+            QueueLock::Retire guard(queue);
+            lose();
+            throw;
+        }
+    }
+    bool own_discarded = false, abandoned = false;
+    const auto reap = [&](uint64_t timeout_ns) {
+        const auto status = retire_prefix(entries_through(fence), retired, timeout_ns, own_discarded, observed);
+        // Whichever thread retired them: the caller goes on to use the memory itself.
+        for (const auto& [commands, index] : jobs) {
+            const auto& chunk = commands->chunks[index];
+            own_discarded |= chunk.settled && !chunk.retired_ok;
+            abandoned |= lost && !chunk.settled;
+        }
+        return status;
+    };
+    IOReturn status;
+    {
+        QueueLock::Retire guard(queue);
+        if (!published) {
+            ++batch_stats.fence_wait_calls;
+            ++batch_stats.fence_wait_sites[std::min<unsigned>(site, BatchStats::site_count - 1)];
+        }
+        status = reap(0);
+    }
+    if (status == kIOReturnTimeout) { // The fence did not end in time, or a recovery still replays a job before it.
+        std::lock_guard guard(queue);
+        WaitSiteScope scope(*this, site);
+        status = reap(wait_ns);
+    }
+    retired.clear();
+    check(status, "PianoA830 render WaitFence");
+    if (abandoned)
+        throw std::runtime_error("PianoA830 render queue is lost");
+    if (own_discarded)
+        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
+}
+
 uint64_t Device::surface_generation(const Allocation& allocation)
 {
     if (!(memory->params.flags & NativeAdrenoParamsSubmitManifestSeed))

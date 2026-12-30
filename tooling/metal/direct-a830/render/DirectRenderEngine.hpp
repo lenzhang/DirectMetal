@@ -853,8 +853,9 @@ private:
         Mode mode, uint64_t pass_id) const;
     void upload_texture_locked(const tex::Transfer& transfer, const RenderBuffer& texture, const void* linear,
                                std::vector<detail::PendingSubmission>& retired);
-    void read_texture_locked(const tex::Transfer& transfer, const RenderBuffer& texture, void* linear,
-                             std::vector<detail::PendingSubmission>& retired);
+    // Gives presentation_order back once the copy is queued: it waits and copies without it.
+    void read_texture(const tex::Transfer& transfer, const RenderBuffer& texture, void* linear,
+                      std::unique_lock<std::mutex>& order, std::vector<detail::PendingSubmission>& retired);
     bool copy_ubwc_to_linear_locked(Surface image, uint32_t width, uint32_t height,
                                     tex::Format format, std::vector<std::byte>& out,
                                     std::vector<detail::PendingSubmission>& retired);

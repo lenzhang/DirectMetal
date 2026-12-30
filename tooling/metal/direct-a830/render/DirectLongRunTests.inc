@@ -124,4 +124,106 @@ void retire_during_kernel_call()
         }
 }
 
+// Pages whose first access stops the thread that makes it until release(): a CPU copy of any length.
+class StoppedPages {
+public:
+    explicit StoppedPages(size_t bytes)
+        : bytes_((bytes + 16383) & ~size_t(16383)),
+          data_(static_cast<std::byte*>(mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)))
+    {
+        require(data_ != MAP_FAILED, "pages for the stopped copy");
+        struct sigaction action{};
+        action.sa_sigaction = [](int signal, siginfo_t* info, void*) {
+            auto* pages = current_.load();
+            auto* at = static_cast<std::byte*>(info->si_addr);
+            if (!pages || at < pages->data_ || at >= pages->data_ + pages->bytes_) {
+                ::signal(signal, SIG_DFL);
+                return;
+            }
+            pages->reached_ = true;
+            while (!pages->released_)
+                usleep(100);
+            mprotect(pages->data_, pages->bytes_, PROT_READ | PROT_WRITE);
+        };
+        action.sa_flags = SA_SIGINFO;
+        sigaction(SIGBUS, &action, &old_bus_);
+        sigaction(SIGSEGV, &action, &old_segv_);
+    }
+    ~StoppedPages()
+    {
+        current_ = nullptr;
+        sigaction(SIGBUS, &old_bus_, nullptr);
+        sigaction(SIGSEGV, &old_segv_, nullptr);
+        munmap(data_, bytes_);
+    }
+    StoppedPages(const StoppedPages&) = delete;
+    StoppedPages& operator=(const StoppedPages&) = delete;
+
+    std::span<std::byte> bytes() const { return {data_, bytes_}; }
+    void protect()
+    {
+        reached_ = released_ = false;
+        current_ = this;
+        require(!mprotect(data_, bytes_, PROT_NONE), "close the pages");
+    }
+    void await_access() const
+    {
+        for (const auto limit = std::chrono::steady_clock::now() + 10s; !reached_; usleep(100))
+            require(std::chrono::steady_clock::now() < limit, "the CPU copy reaches the pages");
+    }
+    void release() { released_ = true; }
+
+private:
+    static inline std::atomic<StoppedPages*> current_{nullptr};
+    size_t bytes_;
+    std::byte* data_;
+    std::atomic<bool> reached_{false}, released_{false};
+    struct sigaction old_bus_{}, old_segv_{};
+};
+
+void readback_outside_order()
+{
+    Fixture f;
+    const auto from = f.engine.allocate(4096), to = f.engine.allocate(4096);
+    const auto during = [&](StoppedPages& pages, const std::string& name, auto&& copy) {
+        pages.protect();
+        auto slow = std::async(std::launch::async, copy);
+        pages.await_access();
+        auto other = std::async(std::launch::async, [&] { queue_job(f.engine, from, to); });
+        const bool meanwhile = other.wait_for(5s) == std::future_status::ready;
+        pages.release();
+        slow.get();
+        other.get();
+        require(meanwhile, name + ": another thread submits during the CPU copy");
+        f.engine.drain();
+        require(f.transport->violations().empty(), name + ": no memory of a running job is released");
+    };
+    for (const auto mode : {M::ubwc, M::tiled, M::linear}) {
+        const std::string name = mode == M::ubwc ? "UBWC readback" : mode == M::tiled ? "tiled readback" : "linear readback";
+        const auto t = texture(f.engine, {.format = F::bgra8_unorm, .mode = mode, .width = 258, .height = 131}, 7);
+        const auto region = transfer(t.layout, {});
+        std::vector<std::byte> expected(region.size);
+        cpu_view(region).copy(t.reference.contents().data(), expected.data(), false);
+        expected = stored(std::move(expected), region);
+        StoppedPages out(region.size);
+        during(out, name, [&] { f.engine.transfer_texture(region, t.gpu, out.bytes().data(), false); });
+        require(std::ranges::equal(out.bytes().first(region.size), expected), name + ": every byte arrives");
+    }
+    {
+        // A copy the 2D engine cannot do reads its source on the CPU.
+        const tex::TextureSpec wide{.format = F::rgba32_float, .mode = M::tiled, .width = 19, .height = 9, .samples = 4};
+        const auto t = texture(f.engine, wide, 8);
+        const auto destination = texture(f.engine, wide, 9);
+        StoppedPages pages(t.layout.size_bytes());
+        std::ranges::copy(t.reference.contents(), pages.bytes().begin());
+        const auto source = f.engine.import(pages.bytes(), std::make_shared<int>());
+        const auto region = transfer(t.layout, {});
+        during(pages, "CPU texture copy", [&] { f.engine.copy_texture(region, source, region, destination.gpu); });
+        std::vector<std::byte> read(region.size), expected(region.size);
+        region.copy(t.reference.contents().data(), expected.data(), false);
+        region.copy(destination.gpu.contents().data(), read.data(), false);
+        require(read == expected, "CPU texture copy: every byte arrives");
+    }
+}
+
 } // namespace long_run_tests

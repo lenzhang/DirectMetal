@@ -7182,8 +7182,8 @@ bool DirectRenderEngine::submit_queued()
 void DirectRenderEngine::drain_if_written(const RenderBuffer& buffer)
 {
     std::vector<PendingSubmission> retired;
-    std::lock_guard order(device_->presentation_order);
-    device_->drain_if_accessed(buffer.allocation_.get(), true, BatchStats::site_written, retired);
+    std::unique_lock order(device_->presentation_order);
+    device_->wait_if_accessed(buffer.allocation_.get(), true, BatchStats::site_written, order, retired);
 }
 
 bool DirectRenderEngine::write_pending(const RenderBuffer& buffer) const
@@ -7195,8 +7195,8 @@ bool DirectRenderEngine::write_pending(const RenderBuffer& buffer) const
 void DirectRenderEngine::drain_if_used(const RenderBuffer& buffer)
 {
     std::vector<PendingSubmission> retired;
-    std::lock_guard order(device_->presentation_order);
-    device_->drain_if_accessed(buffer.allocation_.get(), false, BatchStats::site_texture_use, retired);
+    std::unique_lock order(device_->presentation_order);
+    device_->wait_if_accessed(buffer.allocation_.get(), false, BatchStats::site_texture_use, order, retired);
 }
 
 BatchStats DirectRenderEngine::batch_stats() const
@@ -7455,11 +7455,11 @@ void DirectRenderEngine::transfer_texture(const tex::Transfer& transfer, const R
     if (transfer.backing_end() > texture.size())
         throw std::out_of_range("texture transfer exceeds its allocation");
     std::vector<PendingSubmission> retired; // Released after presentation_order.
-    std::lock_guard order(device_->presentation_order);
+    std::unique_lock order(device_->presentation_order);
     if (upload)
         upload_texture_locked(transfer, texture, linear, retired);
     else
-        read_texture_locked(transfer, texture, linear, retired);
+        read_texture(transfer, texture, linear, order, retired);
 }
 
 void DirectRenderEngine::upload_texture_locked(const tex::Transfer& transfer, const RenderBuffer& texture,
@@ -7646,8 +7646,8 @@ void DirectRenderEngine::upload_texture_locked(const tex::Transfer& transfer, co
     device_->execute(commands, retired, !serial, trace_submit);
 }
 
-void DirectRenderEngine::read_texture_locked(const tex::Transfer& transfer, const RenderBuffer& texture,
-                                             void* linear, std::vector<PendingSubmission>& retired)
+void DirectRenderEngine::read_texture(const tex::Transfer& transfer, const RenderBuffer& texture, void* linear,
+                                      std::unique_lock<std::mutex>& order, std::vector<PendingSubmission>& retired)
 {
     const auto* target = texture.allocation_.get();
     const bool compressed = transfer.main.flag_bytes || transfer.stencil.flag_bytes || texture.contents().empty();
@@ -7664,17 +7664,17 @@ void DirectRenderEngine::read_texture_locked(const tex::Transfer& transfer, cons
                 written = device_->uses_locked(target, true);
             }
         }
-        if (written) {
+        if (written)
             count(texture_counters.readbacks_waited);
-            device_->drain_if_accessed(target, true, BatchStats::site_texture_read, retired);
-        }
+        device_->wait_if_accessed(written ? target : nullptr, true, BatchStats::site_texture_read, order, retired);
         count(texture_counters.readbacks_cpu);
         CopyTimer timer{texture_counters.cpu_readback_us, transfer.size};
         transfer.copy(texture.contents().data(), linear, false);
         return;
     }
     // The CPU cannot read UBWC, nor a sparse texture: a 2D copy into staging, queued after the texture's writers. The ring
-    // runs in order, so its fence also covers earlier unrelated jobs: that wait is the GPU's order.
+    // runs in order, so its fence also covers earlier unrelated jobs: that wait is the GPU's order. The staging memory is this
+    // call's alone: neither the wait nor the copy out of it keeps another thread from submitting.
     const auto planes = transfer_planes(transfer);
     if (planes.size() != 1 || transfer.aspect != tex::Aspect::all)
         throw std::invalid_argument("Direct UBWC readback requires a single color plane");
@@ -7705,7 +7705,10 @@ void DirectRenderEngine::read_texture_locked(const tex::Transfer& transfer, cons
     const bool trace_submit = trace_.submits();
     const bool serial = trace_submit || trace_.split() || trace_.ablate_mask() != 0 || trace_.images_active();
     device_->execute(commands, retired, !serial, trace_submit);
-    device_->drain_if_accessed(staging_bo.get(), false, BatchStats::site_texture_read, retired);
+    device_->wait_if_accessed(staging_bo.get(), false, BatchStats::site_texture_read, order, retired);
+    if (!chunk->retired_ok) // another thread retired it before the wait began
+        throw std::system_error(NativeAdrenoAbiFenceDiscarded, std::system_category(),
+                                "PianoA830 render fence discarded by GPU recovery");
     CopyTimer timer{texture_counters.cpu_readback_us, transfer.size};
     for (uint32_t image = 0; image < transfer.images; ++image) {
         driver_stats::CpuCopyScope scope(driver_stats::CpuCopy::staging, uint64_t(transfer.row_bytes) * transfer.rows);
@@ -7726,7 +7729,7 @@ void DirectRenderEngine::copy_texture(const tex::Transfer& from, const RenderBuf
         from.row_bytes != to.row_bytes)
         throw std::invalid_argument("Direct texture copy requires matching regions and formats");
     std::vector<PendingSubmission> retired; // Released after presentation_order.
-    std::lock_guard order(device_->presentation_order);
+    std::unique_lock order(device_->presentation_order);
     const auto source_planes = transfer_planes(from), destination_planes = transfer_planes(to);
     // The CPU copy, for a plane the 2D engine cannot copy. Each side waits only for its own jobs:
     // the readback for the source's writers, the upload for the destination's users (or stages).
@@ -7735,7 +7738,8 @@ void DirectRenderEngine::copy_texture(const tex::Transfer& from, const RenderBuf
         count(texture_counters.cpu_copy_bytes, from.size);
         CopyTimer timer{texture_counters.cpu_copy_us, from.size};
         std::vector<std::byte> bytes(from.size);
-        read_texture_locked(from, source, bytes.data(), retired);
+        read_texture(from, source, bytes.data(), order, retired);
+        order.lock();
         upload_texture_locked(to, destination, bytes.data(), retired);
     };
     auto [commands, chunk] = new_copy_commands(device_, "tex-copy");

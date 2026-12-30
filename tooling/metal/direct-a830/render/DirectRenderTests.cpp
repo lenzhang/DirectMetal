@@ -64,6 +64,8 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <csignal>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -18825,6 +18827,7 @@ int main(int argc, char* argv[])
                 {"transient-queued-retire", render_transient_queued_retire},
                 {"transient-steady-decay", render_transient_steady_decay},
                 {"retire-during-kernel-call", long_run_tests::retire_during_kernel_call},
+                {"readback-outside-order", long_run_tests::readback_outside_order},
             };
             for (const auto& [name, run] : transient_tests)
                 if (name == scenario) {

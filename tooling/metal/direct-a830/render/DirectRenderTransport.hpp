@@ -676,6 +676,10 @@ struct Device {
     // Retires only the jobs through the last one that accesses (or writes) `target`.
     void drain_if_accessed(const Allocation* target, bool writes_only, unsigned site,
                            std::vector<PendingSubmission>& retired);
+    // The same for a caller that starts no GPU work after it: gives `order` back before it waits, so that other threads
+    // submit and retire meanwhile, and does not take it again.
+    void wait_if_accessed(const Allocation* target, bool writes_only, unsigned site,
+                          std::unique_lock<std::mutex>& order, std::vector<PendingSubmission>& retired);
     // The pending entries through the job of `fence`, 0 when it has been retired.
     size_t entries_through(uint64_t fence) const;
     // The caller owns `queue`, or is a QueueLock::Retire and passes no timeout. Jobs of the prefix that another thread retires
