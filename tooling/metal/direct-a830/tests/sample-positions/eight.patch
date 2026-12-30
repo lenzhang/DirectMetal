@@ -1,0 +1,33 @@
+--- a/tooling/metal/direct-a830/render/DirectRenderEngine.hpp
++++ b/tooling/metal/direct-a830/render/DirectRenderEngine.hpp
+@@ -284,7 +284,7 @@
+ // Turnip's sampleLocationSampleCounts are 2 and 4 (tu_device.cc sample_location_counts), and
+ // -[MTLDevice maxCustomSamplePositions] answers it. A pass of more samples draws at the standard ones.
+ // a6xx.xml has room for more (four samples a register, POS_0..3 on A8XX): tests/sample-positions measures it.
+-inline constexpr uint32_t max_custom_sample_positions = 4;
++inline constexpr uint32_t max_custom_sample_positions = 8;
+ 
+ // The fragment sizes of a pass with a rasterization rate map: a byte for each 8 by 8 pixels, the width's logarithm
+ // times four plus the height's, as Vulkan's fragment shading rate attachment has it. A width or a height is one, two or four pixels.
+--- a/tooling/metal/direct-a830/render/DirectRenderEngine.cpp
++++ b/tooling/metal/direct-a830/render/DirectRenderEngine.cpp
+@@ -2900,6 +2900,9 @@
+ constexpr std::array<SamplePosition, 2> standard_positions_2x{{{0.75f, 0.75f}, {0.25f, 0.25f}}};
+ constexpr std::array<SamplePosition, 4> standard_positions_4x{
+     {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}}};
++constexpr std::array<SamplePosition, 8> standard_positions_8x{
++    {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
++     {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}}};
+ 
+ // tu6_emit_sample_locations<A8XX> (tu_pipeline.cc): GRAS_SC and RB MSAA_SAMPLE_POS_CNTL, then
+ // the positions in GRAS_SC / RB PROGRAMMABLE_MSAA_POS_0..1, 4.4 fixed nibbles per sample
+@@ -2920,7 +2923,8 @@
+     append_registers(words, rb.reg, std::array{uint32_t(rb.value)});
+     if (!enable)
+         return;
+-    const auto* standard = pass.samples == 2 ? standard_positions_2x.data() : standard_positions_4x.data();
++    const auto* standard = pass.samples == 2 ? standard_positions_2x.data()
++                         : pass.samples == 4 ? standard_positions_4x.data() : standard_positions_8x.data();
+     uint64_t packed = 0;
+     for (uint32_t i = 0; i < pass.samples; ++i) {
+         const auto& p = i < pass.sample_position_count ? pass.sample_positions[i] : standard[i];
