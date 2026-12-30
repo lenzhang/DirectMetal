@@ -2104,10 +2104,17 @@ static DirectScissorEntry directScissor(const MTLScissorRect& rect)
 }
 
 // What a draw of `count` indices can read of them. Metal has no error for a draw that names more than its index buffer
-// holds: MAX_INDICES bounds the DMA, and an index past it reads 0 (Turnip's tu_CmdBindIndexBuffer2KHR).
+// holds: MAX_INDICES bounds the DMA, and an index past it reads 0 (Turnip's tu_CmdBindIndexBuffer2KHR; Apple's device too).
 static size_t directIndexBytes(__unsafe_unretained NAMDirectBuffer* source, size_t offset, size_t count, size_t element)
 {
     return offset < source->_length ? std::min(count, (source->_length - offset) / element) * element : 0;
+}
+
+// The offset of the first index Metal reads: one that is no multiple of the index size is rounded down to it (measured on
+// Apple's device, where it is no error either).
+static size_t directIndexOffset(size_t offset, MTLIndexType type)
+{
+    return offset & ~size_t(type == MTLIndexTypeUInt16 ? 1 : 3);
 }
 
 // Buffers may be views of an imported allocation. The Metal offset can be
@@ -2130,6 +2137,7 @@ static bool directIndexBaseVertexFits(NSInteger base)
 {
     if (_recordId)
         directRecordOp(_recordId, "drawi", {directRecValue(primitive), directRecValue(count), directRecValue(type), directRecObject(indices), directRecValue(offset), directRecValue(instances)});
+    offset = directIndexOffset(offset, type);
     const bool provokingVertexLast = _provokingVertexLast;
     const bool primitiveRestart = directRestarts(type <= MTLIndexTypeUInt32 ? _primitiveRestart[type] : 0, primitive);
     ++_recordedDraws;
@@ -2197,6 +2205,7 @@ static bool directIndexBaseVertexFits(NSInteger base)
                indexBuffer:(id<MTLBuffer>)indices indexBufferOffset:(NSUInteger)offset
              indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)argsOffset
 {
+    offset = directIndexOffset(offset, type);
     const bool provokingVertexLast = _provokingVertexLast;
     const bool primitiveRestart = directRestarts(type <= MTLIndexTypeUInt32 ? _primitiveRestart[type] : 0, primitive);
     const size_t recordBytes = indexed ? sizeof(MTLDrawIndexedPrimitivesIndirectArguments)
@@ -2577,8 +2586,7 @@ static void directReplayTexture(piano_render_encoder* encoder, NAMDirectTexture*
     checkedRender(piano_render_set_texture(encoder, stage, u32(index), owned ? &desc : nullptr));
 }
 
-// Indices whose address the command processor cannot fetch, in a copy it can. Metal documents a multiple of the index size
-// for their offset, and draws without it too.
+// Indices whose address the command processor cannot fetch (a view of an imported allocation), in a copy it can.
 static render::BufferView directIndexSnapshot(NAMDirectBuffer* source, const render::BufferView& view, native::vfd::IndexType type)
 {
     // It can be staged only from a valid CPU view. Order this rare CPU reader after any earlier GPU writer.

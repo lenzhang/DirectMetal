@@ -42,6 +42,29 @@ void metal(id<MTLDevice> device, char** argv)
     *static_cast<MTLDrawIndexedPrimitivesIndirectArguments*>(arguments.contents) = {3, 1, 0, 0, 0};
     require(pipeline && other && target && vertex && indices && arguments, "dm256 fixture");
 
+    // The index buffers {address, MAX_INDICES} of the direct draws recorded since `start`.
+    using IndexBuffer = std::pair<uint64_t, uint32_t>;
+    const auto indexBuffers = [](size_t start) {
+        std::vector<IndexBuffer> found;
+        const auto records = dm05Fixture::readTrace();
+        for (size_t r = start; r < records.size(); ++r) {
+            if (records[r].meta.kind != uint32_t(DMTraceKind::ib))
+                continue;
+            std::vector<uint32_t> words(records[r].data.size() / 4);
+            if (!words.empty())
+                std::memcpy(words.data(), records[r].data.data(), words.size() * 4);
+            for (size_t i = 0; i < words.size();) {
+                const bool registers = pkt_is_type4(words[i]);
+                const size_t count = registers ? type4_pkt_size(words[i]) : type7_pkt_size(words[i]);
+                require(i + count < words.size(), "dm256 truncated PM4 packet");
+                if (!registers && cp_type7_opcode(words[i]) == CP_DRAW_INDX_OFFSET && count == 7)
+                    found.emplace_back(words[i + 5] | uint64_t(words[i + 6]) << 32, words[i + 7]);
+                i += 1 + count;
+            }
+        }
+        return found;
+    };
+
     using Encoder = id<MTLRenderCommandEncoder>;
     const auto indexed = [indices](NSUInteger count, MTLIndexType type, NSUInteger offset) {
         return ^(Encoder encoder) {
@@ -65,6 +88,7 @@ void metal(id<MTLDevice> device, char** argv)
         const char* name;
         bool drawn;
         void (^draw)(Encoder);
+        std::optional<std::pair<NSUInteger, uint32_t>> indices = {}; // the first byte and the count the draw may read
     };
     const Case cases[] = {
         {"a vertex buffer that ends inside its first vertex", true, bound(vertex, sizeof(vertices) - 4)},
@@ -74,13 +98,14 @@ void metal(id<MTLDevice> device, char** argv)
         {"vertices past the buffer", true, ^(Encoder encoder) {
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:1 << 20 vertexCount:3];
         }},
-        {"more indices than the buffer holds", true, indexed(1000, MTLIndexTypeUInt16, 0)},
-        {"indices that start at the end", true, indexed(3, MTLIndexTypeUInt16, sizeof(words))},
-        {"indices that start past the end", true, indexed(3, MTLIndexTypeUInt32, sizeof(words) + 4096)},
-        {"16-bit indices at an odd offset", true, indexed(3, MTLIndexTypeUInt16, 1)},
-        {"32-bit indices at half an index", true, indexed(3, MTLIndexTypeUInt32, 2)},
-        {"misaligned indices past the end", true, indexed(1000, MTLIndexTypeUInt32, 2)},
-        {"half an index", true, indexed(3, MTLIndexTypeUInt32, sizeof(words) - 2)},
+        {"more indices than the buffer holds", true, indexed(1000, MTLIndexTypeUInt16, 0), {{0, 32}}},
+        {"indices that start at the end", true, indexed(3, MTLIndexTypeUInt16, sizeof(words)), {{0, 0}}},
+        {"indices that start past the end", true, indexed(3, MTLIndexTypeUInt32, sizeof(words) + 4096), {{0, 0}}},
+        // Apple's device reads from the whole index at or below the offset.
+        {"16-bit indices at an odd offset", true, indexed(3, MTLIndexTypeUInt16, 5), {{4, 3}}},
+        {"32-bit indices at half an index", true, indexed(3, MTLIndexTypeUInt32, 6), {{4, 3}}},
+        {"misaligned indices past the end", true, indexed(1000, MTLIndexTypeUInt32, 6), {{4, 15}}},
+        {"half an index", true, indexed(3, MTLIndexTypeUInt32, sizeof(words) - 2), {{sizeof(words) - 4, 1}}},
         {"an indirect draw of misaligned indices", true, indirect(1, 0)},
         {"an indirect draw of indices past the end", true, indirect(sizeof(words), 0)},
         {"an indirect record past its buffer", false, indirect(0, 4)},
@@ -97,6 +122,7 @@ void metal(id<MTLDevice> device, char** argv)
     for (const auto& test : cases) {
         const auto before = readStats().draws;
         const unsigned failed = failures;
+        const size_t start = dm05Fixture::readTrace().size();
         @autoreleasepool {
             auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = target;
@@ -120,6 +146,13 @@ void metal(id<MTLDevice> device, char** argv)
                     (what + (commands.error.localizedDescription.UTF8String ?: "the command buffer failed")).c_str());
             const auto count = readStats().draws - before;
             require(count == 2u + test.drawn, (what + std::to_string(count) + " draws").c_str());
+            if (test.indices) {
+                const auto& [first, readable] = *test.indices;
+                const auto found = indexBuffers(start);
+                const IndexBuffer expected{readable ? indices.gpuAddress + first : 0, readable};
+                require(!found.empty() && std::ranges::count(found, expected) == long(found.size()),
+                        (what + "another index range").c_str());
+            }
         }
         drawn += test.drawn;
     }

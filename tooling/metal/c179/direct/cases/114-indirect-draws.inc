@@ -199,8 +199,8 @@ static void dm114(id<MTLDevice> device, char** argv)
                 "dm114 retired blit produced the complete private argument record");
     }
 
-    // A record the command processor cannot fetch loses its draw and nothing else. Indices are read where they are, in
-    // a copy at an address it can fetch, or as zeros past the end of their buffer.
+    // A record the command processor cannot fetch loses its draw and nothing else. Indices are read from the
+    // whole index at or below their offset, as on Apple's device, and as zeros past the end of their buffer.
     const auto malformed = [&](const char* what, NSUInteger argsOffset, NSUInteger indexAt, size_t drawn) {
         const Arguments record{3, 1, 0, 0, 0};
         auto arguments = [device newBufferWithBytes:&record length:sizeof(record) options:shared];
@@ -217,7 +217,12 @@ static void dm114(id<MTLDevice> device, char** argv)
             [cb waitUntilCompleted];
             require(cb.status == MTLCommandBufferStatusCompleted && !cb.error, what);
         }
-        require(indirectPacketsSince(t0).size() == drawn, what);
+        const auto packets = indirectPacketsSince(t0);
+        require(packets.size() == drawn, what);
+        const NSUInteger first = indexAt & ~NSUInteger(1);
+        for (const auto& packet : packets)
+            require(first < sizeof(indices16) ? packet.index_address == indexBuffer.gpuAddress + first && packet.max_indices ==
+                        (sizeof(indices16) - first) / 2 : !packet.index_address && !packet.max_indices, what);
     };
     malformed("dm114 an unaligned argument offset loses its draw only", 2, 0, 0);
     malformed("dm114 a record past its buffer's end loses its draw only", sizeof(Arguments) - 4, 0, 0);
