@@ -18795,6 +18795,7 @@ void memory_barrier(std::span<const uint8_t> library)
 #include "DirectCommandStreamTests.inc"
 namespace {
 #include "DirectCanvasPassTests.inc"
+#include "DirectLongRunTests.inc"
 #include "../tests/slim-bundles/RecordedDraws.inc"
 }
 
@@ -18823,6 +18824,7 @@ int main(int argc, char* argv[])
                 {"transient-progressive-retire", render_transient_progressive_retire},
                 {"transient-queued-retire", render_transient_queued_retire},
                 {"transient-steady-decay", render_transient_steady_decay},
+                {"retire-during-kernel-call", long_run_tests::retire_during_kernel_call},
             };
             for (const auto& [name, run] : transient_tests)
                 if (name == scenario) {

@@ -7129,7 +7129,7 @@ IOReturn DirectRenderEngine::retire_completion(const RenderCompletion& completio
         observed = device_->memory->transport->send(NativeAdrenoMethodWaitFence,
                                                    NativeAdrenoAbiWaitFence{fence, timeout_ns});
     } catch (...) {
-        std::lock_guard guard(device_->queue);
+        QueueLock::Retire guard(device_->queue);
         device_->lose();
         throw;
     }
@@ -7139,7 +7139,8 @@ IOReturn DirectRenderEngine::retire_completion(const RenderCompletion& completio
     std::vector<PendingSubmission> retired;
     IOReturn status;
     {
-        std::lock_guard guard(device_->queue);
+        // Not the queue: its owner can be inside a kernel call that takes seconds, and this fence has ended.
+        QueueLock::Retire guard(device_->queue);
         ++device_->batch_stats.fence_wait_calls;
         ++device_->batch_stats.fence_wait_sites[BatchStats::site_completion];
         if (completion.ready())
@@ -7149,9 +7150,7 @@ IOReturn DirectRenderEngine::retire_completion(const RenderCompletion& completio
 
         // A batched job can have several entries sharing its fence. Include
         // them all, and leave any later submission for its own retirement.
-        size_t count = device_->pending.size();
-        while (count && device_->pending[count - 1].fence != fence)
-            --count;
+        const size_t count = device_->entries_through(fence);
         if (!count)
             return kIOReturnNotResponding;
         bool discarded = false;
@@ -7166,7 +7165,7 @@ bool DirectRenderEngine::note_unverified_completion(const RenderCompletion& comp
 {
     if (completion.ready())
         return false;
-    std::lock_guard guard(device_->queue);
+    QueueLock::Retire guard(device_->queue);
     if (completion.ready())
         return false;
     device_->begin_recovery();   // proof C1: LRZ stage 1 bumps lrz_generation on every recovery entry
@@ -8055,7 +8054,7 @@ void DirectRenderEngine::resync()
 
 bool DirectRenderEngine::lost() const
 {
-    std::lock_guard lock(device_->queue);
+    QueueLock::Retire lock(device_->queue);
     return device_->lost;
 }
 

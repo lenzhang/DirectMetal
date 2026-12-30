@@ -524,6 +524,54 @@ inline TransientCredit::Clock::time_point pool_now() noexcept
     return TransientCredit::Clock::time_point(std::chrono::nanoseconds(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX)));
 }
 
+// Device::queue. Its owner is the one thread that queues, submits or waits, and stays that until unlock(). For a kernel call
+// that can take long (SubmitJob, a blocking WaitFence) it leaves the lists alone, KernelCall: whoever waited for a fence
+// that has ended reaps it meanwhile, Retire. A Retire holder makes no such call and starts no work; it takes jobs from the
+// front of `pending` and nothing else, so an owner looks at `pending` again after its call.
+class QueueLock {
+public:
+    void lock()
+    {
+        owner_.lock();
+        lists_.lock();
+    }
+    bool try_lock()
+    {
+        if (!owner_.try_lock())
+            return false;
+        if (lists_.try_lock())
+            return true;
+        owner_.unlock();
+        return false;
+    }
+    void unlock()
+    {
+        lists_.unlock();
+        owner_.unlock();
+    }
+
+    class KernelCall {
+    public:
+        explicit KernelCall(QueueLock& queue) : lists_(queue.lists_) { lists_.unlock(); }
+        ~KernelCall() { lists_.lock(); }
+        KernelCall(const KernelCall&) = delete;
+        KernelCall& operator=(const KernelCall&) = delete;
+
+    private:
+        std::mutex& lists_;
+    };
+    class Retire {
+    public:
+        explicit Retire(QueueLock& queue) : lock_(queue.lists_) {}
+
+    private:
+        std::lock_guard<std::mutex> lock_;
+    };
+
+private:
+    std::mutex owner_, lists_; // in this order
+};
+
 struct Device {
     // NativeAdrenoSubmit::slotLocked allows the render server's reserved slot
     // and 12 shared slots. Busy is authoritative for ring and slot pressure,
@@ -628,6 +676,10 @@ struct Device {
     // Retires only the jobs through the last one that accesses (or writes) `target`.
     void drain_if_accessed(const Allocation* target, bool writes_only, unsigned site,
                            std::vector<PendingSubmission>& retired);
+    // The pending entries through the job of `fence`, 0 when it has been retired.
+    size_t entries_through(uint64_t fence) const;
+    // The caller owns `queue`, or is a QueueLock::Retire and passes no timeout. Jobs of the prefix that another thread retires
+    // during the wait are in `retired` too, and count as this call's.
     // own_discarded: a recovery dropped a job of the calling command buffer, or one with no completion to tell its owner. Any
     // other dropped job is the failure of the command buffer whose completion records it, whoever retires it.
     IOReturn retire_prefix(size_t count, std::vector<PendingSubmission>& retired,
@@ -666,7 +718,7 @@ struct Device {
     // dumps read it through this pointer (never owning it).
     RuntimeTrace* trace = nullptr;
     std::mutex presentation_order;
-    std::mutex queue;
+    QueueLock queue;
     std::deque<PendingSubmission> pending;
     TransientCredit transient_credit;
     TransientCredit::Clock::time_point next_transient_sample{};

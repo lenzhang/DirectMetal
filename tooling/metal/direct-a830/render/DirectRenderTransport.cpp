@@ -1926,7 +1926,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, std::vector<
                     ++batch_stats.split_staging;
                 } else if (append()) {
                     chunk.submitted = false;
-                    chunk.retired_ok = false;
+                    chunk.retired_ok = chunk.settled = false;
                     batch.push_back({commands, RenderResidencyScope::current_, index, 0, primary,
                                      RenderResidencyScope::completion_, RenderResidencyScope::worker_stats(), lease});
                     batch_transient_bytes += chunk.transient_bytes;
@@ -1947,7 +1947,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, std::vector<
             std::ranges::copy(chunk.wire.buffers, batch_wire.buffers);
             batch_wire.manifest_flags = chunk.wire.manifest_flags & ~NativeAdrenoManifestFlagComplete;
             chunk.submitted = false;
-            chunk.retired_ok = false;
+            chunk.retired_ok = chunk.settled = false;
             batch.push_back({commands, RenderResidencyScope::current_, index, 0, 0,
                              RenderResidencyScope::completion_, RenderResidencyScope::worker_stats(), lease});
             batch_transient_bytes = chunk.transient_bytes;
@@ -2110,7 +2110,7 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, std::vector<
         }
         stranded.reserve(stranded.size() + 1);
         __asm__ volatile("dmb oshst" ::: "memory");
-        chunk.retired_ok = false;
+        chunk.retired_ok = chunk.settled = false;
         NativeAdrenoAbiSubmitReply result{};
         IOReturn status = kIOReturnSuccess;
         bool accepted = false, issued = false;
@@ -2210,6 +2210,9 @@ uint64_t Device::execute(const std::shared_ptr<Commands>& commands, std::vector<
         WaitSiteScope site(*this, BatchStats::site_writeback);
         retire_through_job_locked(pending.size(), retired);
     }
+    // One of these jobs may have been retired while a later one was on its way to the kernel.
+    if (std::ranges::any_of(commands->chunks, [](const Chunk& chunk) { return chunk.settled && !chunk.retired_ok; }))
+        check(NativeAdrenoAbiFenceDiscarded, "PianoA830 render fence discarded by GPU recovery");
     // Publish temporary attachments only after all fences succeed.
     for (const auto& copy : commands->after) copy();
     for (const auto& access : commands->transfer_accesses)
@@ -2302,7 +2305,11 @@ IOReturn Device::submit_job_locked(const NativeAdrenoSubmitCommands& wire, std::
                                    uint64_t bytes, NativeAdrenoAbiSubmitReply& reply)
 {
     const auto started = std::chrono::steady_clock::now();
-    const auto status = memory->transport->submit_job(wire, pins, bytes, reply);
+    IOReturn status;
+    {
+        QueueLock::KernelCall call(queue);
+        status = memory->transport->submit_job(wire, pins, bytes, reply);
+    }
     const auto ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started).count());
     ++batch_stats.submit_calls;
@@ -2694,6 +2701,14 @@ void Device::hand_over_owners(PendingSubmission& entry) noexcept
     }
 }
 
+size_t Device::entries_through(uint64_t fence) const
+{
+    size_t count = pending.size();
+    while (count && pending[count - 1].fence != fence)
+        --count;
+    return count;
+}
+
 IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& retired,
                                uint64_t timeout_ns, bool& own_discarded,
                                std::optional<IOReturn> observed_tail)
@@ -2702,6 +2717,37 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
     if (!count)
         return kIOReturnSuccess;
     retired.reserve(retired.size() + count);
+    size_t done = 0; // Entries of the prefix that are no longer pending.
+    // What the prefix was when the first blocking call began, and `done` then.
+    std::vector<PendingSubmission> watched;
+    size_t watched_from = 0;
+    const auto blocking_wait = [&](uint64_t fence, uint64_t limit_ns) {
+        if (watched.empty()) {
+            watched.reserve(count - done);
+            watched_from = done;
+            for (size_t i = 0; i < count - done; ++i)
+                watched.push_back({.commands = pending[i].commands, .chunk = pending[i].chunk, .fence = pending[i].fence,
+                                   .completion = pending[i].completion});
+        }
+        const bool was_lost = lost;
+        const auto before = pending.size();
+        IOReturn status;
+        {
+            QueueLock::KernelCall call(queue);
+            status = memory->transport->send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, limit_ns});
+        }
+        for (auto taken = std::min(before - pending.size(), count - done); taken; --taken, ++done) {
+            auto& entry = watched[done - watched_from];
+            const auto& chunk = entry.commands->chunks[entry.chunk];
+            entry.discarded = chunk.settled && !chunk.retired_ok;
+            own_discarded |= entry.discarded &&
+                (!entry.completion || entry.completion == RenderResidencyScope::completion_);
+            retired.push_back(std::move(entry));
+        }
+        if (lost && !was_lost)
+            return IOReturn(kIOReturnOffline);
+        return done == count ? IOReturn(kIOReturnSuccess) : status;
+    };
     const auto wait_one = [&](uint64_t queue, uint64_t fence, uint64_t limit_ns,
                               std::optional<IOReturn> observed = {}) -> IOReturn {
         if (!observed && memory->completed(queue, fence))
@@ -2719,8 +2765,8 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
                 ++batch_stats.fence_poll_calls;
             }
             try {
-                status = memory->transport->send(NativeAdrenoMethodWaitFence,
-                                                 NativeAdrenoAbiWaitFence{fence, limit_ns});
+                status = limit_ns ? blocking_wait(fence, limit_ns) :
+                    memory->transport->send(NativeAdrenoMethodWaitFence, NativeAdrenoAbiWaitFence{fence, 0});
             } catch (...) {
                 lose();
                 throw;
@@ -2757,7 +2803,7 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
 
     uint64_t polled_fence = 0;
     IOReturn polled_status = kIOReturnSuccess;
-    for (size_t i = 0; i < count; ++i) {
+    while (done < count) {
         auto& entry = pending.front();
         auto& chunk = entry.commands->chunks[entry.chunk];
         IOReturn status = tail_status;
@@ -2766,22 +2812,26 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
         // endpoint timestamps while the tail replays successfully. Poll every
         // prefix fence even when its timestamps look complete. The passes of
         // one batched job share its fence and its outcome: poll it once.
-        if (i && entry.fence == polled_fence) {
+        if (entry.fence == polled_fence) {
             status = polled_status;
-        } else if (i + 1 < count && entry.fence != tail_fence) {
+        } else if (done + 1 < count && entry.fence != tail_fence) {
             const auto elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - began).count());
             const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
             const bool blocking = check_prefix || chunk.timestamp(0) == UINT64_MAX || chunk.timestamp(1) == UINT64_MAX;
-            status = wait_one(chunk.wire.queue, entry.fence, blocking ? remaining : 0);
+            const uint64_t fence = entry.fence;
+            const size_t before = done;
+            status = wait_one(chunk.wire.queue, fence, blocking ? remaining : 0);
             if (status == kIOReturnTimeout || status == kIOReturnNotResponding)
                 return status;
             if (status != kIOReturnSuccess && status != NativeAdrenoAbiFenceDiscarded)
                 return status;
             if (status == kIOReturnSuccess)
                 __asm__ volatile("dmb osh" ::: "memory");
-            polled_fence = entry.fence;
+            polled_fence = fence;
             polled_status = status;
+            if (done != before)
+                continue; // Another thread took this job.
         }
         if (status == NativeAdrenoAbiFenceDiscarded) {
             begin_recovery();
@@ -2805,6 +2855,7 @@ IOReturn Device::retire_prefix(size_t count, std::vector<PendingSubmission>& ret
                 pending_transient_bytes -= bo->mapped;
         pending_staging_chunks -= chunk.staging_imports;
         pending.pop_front();
+        ++done;
     }
     if (pending.empty())
         recovery_pending = false;
@@ -2951,6 +3002,7 @@ Device::~Device()
     }
     purge_transient_pool(true);
     std::vector<PendingSubmission> retired;
+    std::lock_guard guard(queue);
     try {
         flush_batch_locked(retired);
     } catch (...) {
