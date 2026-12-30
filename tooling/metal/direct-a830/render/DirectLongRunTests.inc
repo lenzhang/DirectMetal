@@ -251,4 +251,42 @@ void transient_burst_decay()
     require(io->bo_allocs == allocs, "and allocate none");
 }
 
+void index_snapshot_idle()
+{
+    Fixture f;
+    auto pool = std::make_shared<IndexSnapshotPool>(16 * 1024 * 1024, true);
+    const auto arena = [&] {
+        auto out = std::make_shared<IndexSnapshots>(pool);
+        const std::array<uint16_t, 3> source{0, 1, 2};
+        out->copy(std::as_bytes(std::span(source)), vfd::IndexType::UInt16, 0,
+                  [&](size_t size) { return f.engine.allocate(size); });
+        return out;
+    };
+    const auto live = [&] { return f.transport->stats().live_bos; };
+    const auto falls_to = [&](size_t count) {
+        for (const auto limit = std::chrono::steady_clock::now() + 5s; live() > count; std::this_thread::sleep_for(1ms))
+            if (std::chrono::steady_clock::now() > limit)
+                return false;
+        return live() == count;
+    };
+    const auto start = live();
+    for (unsigned round = 0; round < 2; ++round) {
+        // 256 command buffers wait for the GPU: the whole pool.
+        std::vector<std::shared_ptr<IndexSnapshots>> backlog;
+        for (unsigned i = 0; i < 256; ++i)
+            backlog.push_back(arena());
+        require(live() == start + 256 && !pool->stats().fallbacks, "one block for each command buffer in flight");
+        backlog.clear();
+        for (const auto end = std::chrono::steady_clock::now() + 1s;
+             std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(1ms))
+            arena();
+        require(live() == start + 1, "steady command buffers keep the one block they use (" +
+                std::to_string(live() - start) + " left)");
+        require(falls_to(start), "an idle pool keeps none");
+    }
+    arena();
+    pool.reset();
+    require(falls_to(start), "the pool may end before its timer");
+}
+
 } // namespace long_run_tests

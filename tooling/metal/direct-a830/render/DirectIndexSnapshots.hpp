@@ -7,16 +7,20 @@
 #include <dispatch/dispatch.h>
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <new>
 
 namespace piano::a830::render {
 
+// Blocks go back to the pool when their command buffer retires. The pool keeps an idle block for idle_period: every command
+// buffer that waits for the GPU holds a block, so a backlog leaves more of them than the load after it needs.
 class IndexSnapshotPool : public std::enable_shared_from_this<IndexSnapshotPool> {
 public:
     static constexpr size_t min_block = 64 * 1024;
     static constexpr size_t max_block = 4 * 1024 * 1024;
+    static constexpr auto idle_period = std::chrono::milliseconds(250);
 
     explicit IndexSnapshotPool(size_t capacity = 16 * 1024 * 1024, bool defer_releases = false)
         : capacity_(capacity), defer_releases_(defer_releases) { idle_.reserve(capacity / min_block); }
@@ -34,15 +38,14 @@ public:
         {
             std::lock_guard lock(mutex_);
             auto best = idle_.end();
-            for (auto it = idle_.begin(); it != idle_.end(); ++it) {
-                if (it->size() >= size && (best == idle_.end() || it->size() < best->size()))
+            for (auto it = idle_.end(); it != idle_.begin();) { // the newest that fits, so that the others expire
+                --it;
+                if (it->buffer.size() >= size && (best == idle_.end() || it->buffer.size() < best->buffer.size()))
                     best = it;
             }
             if (best != idle_.end()) {
-                auto buffer = std::move(*best);
-                if (best != idle_.end() - 1)
-                    *best = std::move(idle_.back());
-                idle_.pop_back();
+                auto buffer = std::move(best->buffer);
+                idle_.erase(best);
                 return {std::move(buffer), true, false};
             }
             pooled = size >= min_block && size <= max_block && size <= capacity_ - reserved_;
@@ -72,12 +75,15 @@ public:
         size_t spill_bytes = 0;
         {
             std::lock_guard lock(mutex_);
+            const auto now = Clock::now();
             for (auto& block : blocks) {
                 if (block.pooled)
-                    idle_.push_back(std::move(block.buffer));
+                    idle_.push_back({std::move(block.buffer), now});
                 else
                     spill_bytes = std::min(max_block, spill_bytes + std::min(max_block, size_t(block.buffer.size())));
             }
+            if (!idle_.empty() && !expiry_armed_)
+                arm_expiry_locked(idle_.front().since + idle_period - now);
         }
         // Release spill BOs together. Bound deferred memory and release
         // immediately under sustained pressure, outside the pool lock.
@@ -104,6 +110,44 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+    struct Idle {
+        RenderBuffer buffer;
+        Clock::time_point since;
+    };
+
+    void arm_expiry_locked(Clock::duration delay) noexcept
+    {
+        auto* pool = new (std::nothrow) std::weak_ptr<IndexSnapshotPool>(weak_from_this());
+        if (!pool)
+            return; // the next recycle arms it
+        expiry_armed_ = true;
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(delay).count()),
+                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), pool, [](void* work) {
+            const std::unique_ptr<std::weak_ptr<IndexSnapshotPool>> owned(static_cast<std::weak_ptr<IndexSnapshotPool>*>(work));
+            if (const auto live = owned->lock())
+                live->expire();
+        });
+    }
+
+    void expire() noexcept
+    {
+        // One at a time, each freed outside the lock.
+        for (;;) {
+            RenderBuffer victim;
+            std::lock_guard lock(mutex_);
+            expiry_armed_ = false;
+            if (idle_.empty())
+                return;
+            const auto left = idle_.front().since + idle_period - Clock::now();
+            if (left > Clock::duration::zero())
+                return arm_expiry_locked(left);
+            victim = std::move(idle_.front().buffer);
+            reserved_ -= victim.size();
+            idle_.erase(idle_.begin());
+        }
+    }
+
     struct Spill {
         std::shared_ptr<IndexSnapshotPool> pool;
         std::vector<Block> blocks;
@@ -112,7 +156,8 @@ private:
     const bool defer_releases_;
     std::atomic<bool> releasing_{false};
     mutable std::mutex mutex_;
-    std::vector<RenderBuffer> idle_;
+    std::vector<Idle> idle_; // Oldest first.
+    bool expiry_armed_ = false;
     size_t reserved_ = 0, high_water_ = 0, fallbacks_ = 0;
 };
 

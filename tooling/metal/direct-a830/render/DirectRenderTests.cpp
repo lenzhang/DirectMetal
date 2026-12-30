@@ -18829,6 +18829,7 @@ int main(int argc, char* argv[])
                 {"transient-burst-decay", long_run_tests::transient_burst_decay},
                 {"retire-during-kernel-call", long_run_tests::retire_during_kernel_call},
                 {"readback-outside-order", long_run_tests::readback_outside_order},
+                {"index-snapshot-idle", long_run_tests::index_snapshot_idle},
             };
             for (const auto& [name, run] : transient_tests)
                 if (name == scenario) {

@@ -81,7 +81,7 @@ test('direct-render-gpu-times', render_tests, args : ['gpu-times', '-', '-', '-'
 foreach scenario : ['transient-credit', 'transient-stats', 'transient-readout', 'transient-blit-scratch',
                     'transient-staging-split', 'transient-progressive-retire', 'transient-queued-retire',
                     'transient-steady-decay', 'transient-burst-decay', 'retire-during-kernel-call',
-                    'readback-outside-order']
+                    'readback-outside-order', 'index-snapshot-idle']
   test('direct-render-' + scenario, render_tests, args : [scenario, '-', '-', '-'],
     env : render_env, suite : ['piano-direct-a830', 'piano-direct-render'])
 endforeach
