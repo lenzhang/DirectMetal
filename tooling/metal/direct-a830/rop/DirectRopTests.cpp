@@ -1337,7 +1337,9 @@ void test_rasterizer()
                     for (uint32_t address : {0x8211u, 0x9306u, 0x930eu})
                         same(c.stream.word(address), fill == TriangleFillMode::Fill ? 3u : fill == TriangleFillMode::Lines ? 2u : 1u,
                              "polygon mode");
-                    same(c.stream.word(0x9812), 2u, "PC degenerate raster mode");
+                    // The polygon mode, as Turnip writes it (tu_pipeline.cc, PC_DGEN_RAST_CNTL), but LINES for filled
+                    // triangles: TRIANGLES has the PC discard repeated indices, which can fault on the A830.
+                    same(c.stream.word(0x9812), fill == TriangleFillMode::Points ? 1u : 2u, "PC degenerate raster mode");
                     same(c.registers.cull_front, cull == CullMode::Front, "decoded front cull");
                     same(c.registers.cull_back, cull == CullMode::Back, "decoded back cull");
                     same(c.registers.front_cw, winding == Winding::Clockwise, "decoded winding");
