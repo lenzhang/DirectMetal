@@ -5,6 +5,7 @@ namespace long_run_tests {
 using namespace std::chrono_literals;
 using namespace texture_transfer_tests;
 using piano::a830::render::detail::Device;
+using piano::a830::render::detail::TransientCredit;
 
 // Holds the next call of one method inside the "kernel" until open(). For WaitFence: the next one that may block.
 struct GateTransport final : piano::a830::detail::Transport {
@@ -224,6 +225,30 @@ void readback_outside_order()
         region.copy(destination.gpu.contents().data(), read.data(), false);
         require(read == expected, "CPU texture copy: every byte arrives");
     }
+}
+
+// A burst leaves 64 small BOs. Each frame after it needs two.
+void transient_burst_decay()
+{
+    auto io = std::make_shared<RetryTransport>();
+    auto device = std::make_shared<Device>(io, render_aperture);
+    std::vector<std::shared_ptr<piano::a830::render::detail::Allocation>> burst;
+    for (unsigned i = 0; i < 64; ++i)
+        burst.push_back(device->take_transient(4096, false, false));
+    for (auto& bo : burst)
+        device->recycle_transient(std::move(bo));
+    require(device->transient_pool.size() == 64, "the pool keeps the burst's BOs for a while");
+    const auto allocs = io->bo_allocs;
+    for (const auto end = std::chrono::steady_clock::now() + 3 * TransientCredit::sample_period;
+         std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(2ms)) {
+        auto a = device->take_transient(4096, false, false), b = device->take_transient(4096, false, false);
+        device->recycle_transient(std::move(a));
+        device->recycle_transient(std::move(b));
+        device->expire_transient_pool();
+    }
+    require(device->transient_pool.size() == 2, "steady frames keep the BOs they use, not the burst's (" +
+            std::to_string(device->transient_pool.size()) + " left)");
+    require(io->bo_allocs == allocs, "and allocate none");
 }
 
 } // namespace long_run_tests

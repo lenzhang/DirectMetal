@@ -1063,9 +1063,10 @@ std::shared_ptr<Allocation> Device::take_transient(uint64_t count, bool single_i
         if (reuse == TransientReuse::Fresh)
             return {};
         std::lock_guard lock(transient_pool_mutex);
+        // The newest that fits: the BOs the current load does not need keep their old stamps and expire.
         auto best = transient_pool.end();
-        for (auto entry = transient_pool.begin(); entry != transient_pool.end(); ++entry) {
-            const auto& candidate = entry->bo;
+        for (auto entry = transient_pool.end(); entry != transient_pool.begin();) {
+            const auto& candidate = (--entry)->bo;
             if (candidate->mapped < needed_mapped || candidate->mapped > max_mapped)
                 continue;
             if (single_ib && (candidate->address >> 32) != ((candidate->address + candidate->mapped - 1) >> 32))

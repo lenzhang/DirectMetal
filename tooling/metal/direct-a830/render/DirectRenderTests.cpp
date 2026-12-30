@@ -18826,6 +18826,7 @@ int main(int argc, char* argv[])
                 {"transient-progressive-retire", render_transient_progressive_retire},
                 {"transient-queued-retire", render_transient_queued_retire},
                 {"transient-steady-decay", render_transient_steady_decay},
+                {"transient-burst-decay", long_run_tests::transient_burst_decay},
                 {"retire-during-kernel-call", long_run_tests::retire_during_kernel_call},
                 {"readback-outside-order", long_run_tests::readback_outside_order},
             };
