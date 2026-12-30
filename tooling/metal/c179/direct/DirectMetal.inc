@@ -3228,11 +3228,19 @@ static NSArray<NAMDirectLibrary*>* directLibrarySnapshot(NAMDirectLibrary* queri
     std::snprintf(context, sizeof(context), "op=newFunctionWithConstants entry=%.80s lib=%.64s ftype=%d entries=%lu install=%.48s label=%.48s",
                   name ? name.UTF8String : "null", _origin.UTF8String ?: "unknown", fileType,
                   (unsigned long)_entries.count, _installName.UTF8String ?: "-", self.label.UTF8String ?: "-");
+    auto* function = (NAMDirectFunction*)[self newFunctionWithName:name];
+    if (!function) {
+        // An answer, not a failure: Espresso asks for elementwise_add_f16_pack4, which its library has on no system, and
+        // takes another kernel. Name, code and text are those of Apple's driver.
+        [[clang::no_destroy]] static os_log_t const log = os_log_create("com.unixnu.piano.direct", "function");
+        os_log_info(log, "function not found %{public}s", context);
+        if (error)
+            *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorFunctionNotFound userInfo:@{
+                NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Function %@ was not found in the library", name]}];
+        return nil;
+    }
     return makeMetal<id<MTLFunction>>(error, MTLLibraryErrorDomain,
                                       piano::direct::FailureReason::dispatch_variant_failed, context, [&] {
-        auto* function = (NAMDirectFunction*)[self newFunctionWithName:name];
-        if (!function)
-            throw std::invalid_argument("Metal function was not found");
         function.constants = copyConstants(values);
         return function;
     });
