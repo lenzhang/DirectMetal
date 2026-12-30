@@ -620,6 +620,9 @@ public:
     std::span<const CommandInfo> streams() const;
     ChunkEncodeStats chunk_encode_stats() const;
     size_t draw_count() const;
+    // The draws of the pass that no packets could be built for. The pass has every other one.
+    size_t refused_draws() const;
+    const std::string& refusal() const; // why the first of them was refused
 
 private:
     std::shared_ptr<detail::Commands> commands_;
@@ -839,8 +842,9 @@ private:
     BlitCommands encode_blits(std::span<const Blit> operations, const char* origin);
     uint64_t submit_blits_locked(const BlitCommands&, std::vector<detail::PendingSubmission>& retired,
                                  bool trace_submit, bool pipelined = false);
+    struct Refusals;
     RenderCommands encode_pass(const RenderEncoder& encoder, bool allow_empty_elision = true,
-                               bool allow_color_gmem = true);
+                               bool allow_color_gmem = true, const Refusals* refusals = nullptr);
     uint64_t trace_pass(const RenderPass& pass, Mode mode, std::span<const Draw> draws,
                         const RuntimeTrace::PassOptions& options, const char* why = "");
     std::unique_ptr<detail::ImageCapturePlan> build_image_capture_plan(

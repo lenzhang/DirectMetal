@@ -390,7 +390,7 @@ void check_enums(const RopState& s)
         refuse("cull mode is not a Metal cull mode");
     if (uint32_t(r.front_face_winding) > uint32_t(Winding::CounterClockwise))
         refuse("winding is not a Metal winding");
-    if (uint32_t(r.triangle_fill_mode) > uint32_t(TriangleFillMode::Lines))
+    if (uint32_t(r.triangle_fill_mode) > uint32_t(TriangleFillMode::Points))
         refuse("triangle fill mode is not a Metal triangle fill mode");
     if (uint32_t(r.depth_clip_mode) > uint32_t(DepthClipMode::Clamp))
         refuse("depth clip mode is not a Metal depth clip mode");
@@ -608,8 +608,9 @@ Plan make_plan(const RopState& s)
     // enables the clamp and both modes clamp to the viewport depth range.
     p.near_clip_disabled = p.far_clip_disabled = r.depth_clip_mode == DepthClipMode::Clamp;
     p.zero_gb_scale_z = !r.negative_one_to_one;
-    p.polygon_mode = r.triangle_fill_mode == TriangleFillMode::Fill ? HwPolygonMode::Triangles
-                                                                     : HwPolygonMode::Lines;
+    p.polygon_mode = r.triangle_fill_mode == TriangleFillMode::Fill    ? HwPolygonMode::Triangles
+                     : r.triangle_fill_mode == TriangleFillMode::Lines ? HwPolygonMode::Lines
+                                                                       : HwPolygonMode::Points;
     p.poly_offset = r.depth_bias_enabled;
     p.line_half_width = quarters(std::fmin(std::fmax(r.line_width, kLineWidth), kMaxLineWidth) / 2.0f);
     p.rasterizer_discard = r.rasterizer_discard;

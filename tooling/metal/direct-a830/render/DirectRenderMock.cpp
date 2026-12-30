@@ -1438,21 +1438,20 @@ private:
         if (opcode == CP_DRAW_INDX_OFFSET && (!data[1] || !data[2]))
             return true;
         const auto index_stride = draw_index_stride(data[0]);
+        // MAX_INDICES bounds the index DMA whatever the draw's count is; none is the null index buffer.
+        const auto index_buffer = [&](uint64_t base, uint64_t max_indices, unsigned alignment) {
+            return max_indices ? find(views_, base, max_indices * index_stride, read, alignment) != nullptr : !base;
+        };
         if (opcode == CP_DRAW_INDIRECT_MULTI) {
             const auto draw = multi_draw_record(data);
             if (!draw || !find(views_, draw->arguments, draw->record_bytes, read))
                 return false;
-            if (draw->record_bytes == 20 && (!draw->index_count ||
-                !find(views_, draw->indices, uint64_t(draw->index_count) * index_stride, read, index_stride)))
+            if (draw->record_bytes == 20 && !index_buffer(draw->indices, draw->index_count, index_stride))
                 return false;
         }
-        if (opcode == CP_DRAW_INDX_OFFSET && data.size() == 7) {
-            if (uint64_t(data[3]) + data[2] > data[6] ||
-                !find(views_, address(data.subspan(4)), uint64_t(data[6]) * index_stride, read, index_stride))
-                return false;
-        }
-        if (opcode == CP_DRAW_INDX_INDIRECT &&
-            !find(views_, address(data.subspan(1)) & ~UINT64_C(3), uint64_t(data[3]) * index_stride, read))
+        if (opcode == CP_DRAW_INDX_OFFSET && data.size() == 7 && !index_buffer(address(data.subspan(4)), data[6], index_stride))
+            return false;
+        if (opcode == CP_DRAW_INDX_INDIRECT && !index_buffer(address(data.subspan(1)) & ~UINT64_C(3), data[3], 1))
             return false;
         if (binning_) {
             ++stats.bin_draws;

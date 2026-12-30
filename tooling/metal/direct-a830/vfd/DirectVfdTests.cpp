@@ -1181,8 +1181,10 @@ void refusal_test()
         {"binding at 2^48 - 4 of four bytes is fine",
          [](VertexState& s) { s.buffers[0].iova = kIovaLimit - 0x1000; }, nullptr},
         {"empty binding", [](VertexState& s) { s.buffers[0].byte_size = 0; }, "below 2^48"},
-        {"binding over four gigabytes",
-         [](VertexState& s) { s.buffers[0].byte_size = 0x100000000ull; }, "VFD_FETCH_SIZE"},
+        // Turnip's null vertex buffer: base 0 and size 0, and every fetch reads 0.
+        {"null binding is drawn", [](VertexState& s) { s.buffers[0].iova = s.buffers[0].byte_size = 0; }, nullptr},
+        {"binding over four gigabytes is clamped to VFD_FETCH_SIZE",
+         [](VertexState& s) { s.buffers[0].byte_size = 0x100000000ull; }, nullptr},
         {"stride 4096", [](VertexState& s) { s.buffers[0].stride = 4096; }, "VFD_BINDING_STRIDE"},
         {"stride 4095 is fine",
          [](VertexState& s) {
@@ -1213,13 +1215,16 @@ void refusal_test()
         {"attribute past the stride is fine",
          [](VertexState& s) { s.attributes[0].format = VertexFormat::Float4; s.attributes[0].offset = 4; },
          nullptr},
-        {"attribute past the buffer",
+        // VFD_VERTEX_BUFFER_SIZE clamps the fetch: what is past the end reads 0 (W-136 V24).
+        {"attribute past the buffer is drawn",
          [](VertexState& s) {
              s.buffers[0].stride = 0;
              s.attributes[0].format = VertexFormat::Float4;
              s.attributes[0].offset = 4096 - 12;
          },
-         "ends past its"},
+         nullptr},
+        {"attribute wholly past the buffer is drawn",
+         [](VertexState& s) { s.buffers[0].byte_size = 4; s.attributes[0].offset = 64; }, nullptr},
         {"register not at x", [](VertexState& s) { s.attributes[0].shader_regid = 4; },
          "x component"},
         {"register past r31", [](VertexState& s) { s.attributes[0].shader_regid = 256; },
@@ -1271,10 +1276,12 @@ void refusal_test()
         {"index buffer with no bytes",
          [&](VertexState& s) { indexed(s); s.index_buffer.byte_size = 0; },
          "below 2^48"},
-        {"index count past the buffer",
-         [&](VertexState& s) { indexed(s); s.draws[0].vertex_count = 9; }, "runs past the index buffer"},
-        {"first index past the buffer",
-         [&](VertexState& s) { indexed(s); s.draws[0].first_index = 6; }, "runs past the index buffer"},
+        {"null index buffer is drawn", [&](VertexState& s) { indexed(s); s.index_buffer = {}; }, nullptr},
+        // MAX_INDICES bounds the index DMA, as for Turnip.
+        {"index count past the buffer is drawn",
+         [&](VertexState& s) { indexed(s); s.draws[0].vertex_count = 9; }, nullptr},
+        {"first index past the buffer is drawn",
+         [&](VertexState& s) { indexed(s); s.draws[0].first_index = 6; }, nullptr},
         // Fetches past a binding are VFD_VERTEX_BUFFER_SIZE's to clamp, not the CPU's to refuse (W-136 V24).
         {"vertex fetch past the binding is drawn",
          [](VertexState& s) { s.draws[0].base_vertex = 400; }, nullptr},
@@ -1587,7 +1594,7 @@ void mutation_test()
         {"indexed draw with no instances",
          [&](std::vector<uint32_t>& w) { w[indexed + 2] = 0; }, "no vertices or no instances"},
         {"first index past the buffer",
-         [&](std::vector<uint32_t>& w) { w[indexed + 4] = 15; }, "runs past MAX_INDICES"},
+         [&](std::vector<uint32_t>& w) { w[indexed + 4] = 15; }, "not the encoding"},
         {"index buffer on an odd address",
          [&](std::vector<uint32_t>& w) { w[indexed + 5] = 0x3001; },
          "not aligned to its index size"},

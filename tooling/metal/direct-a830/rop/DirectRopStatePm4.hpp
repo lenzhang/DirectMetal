@@ -104,7 +104,8 @@ enum class StencilOperation : uint8_t {
 };
 enum class CullMode : uint8_t { None = 0, Front = 1, Back = 2 };
 enum class Winding : uint8_t { Clockwise = 0, CounterClockwise = 1 };
-enum class TriangleFillMode : uint8_t { Fill = 0, Lines = 1 };
+// Points is not in Metal's headers: AppleMetalOpenGLRenderer passes 2 for glPolygonMode(GL_POINT).
+enum class TriangleFillMode : uint8_t { Fill = 0, Lines = 1, Points = 2 };
 enum class DepthClipMode : uint8_t { Clip = 0, Clamp = 1 };
 // Metal 26's Unspecialized values (MTLRenderPipeline.h:47-76) behave as Add,
 // as One for a source factor and Zero for a destination factor until the app

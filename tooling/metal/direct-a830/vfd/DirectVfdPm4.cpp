@@ -256,12 +256,6 @@ bool valid_gpu_range(uint64_t iova, uint64_t byte_size, uint32_t alignment) noex
 
 namespace {
 
-// The end of an attribute inside its vertex: offset plus the bytes of one fetch.
-uint64_t attribute_end(const VertexAttribute& attr, const FormatInfo& info)
-{
-    return uint64_t(attr.offset) + info.size;
-}
-
 // What the encoder needs from a state that passed every check.
 struct Plan {
     uint32_t slot_count = 0;      // VFD decodes: one per attribute location
@@ -342,14 +336,14 @@ void check_draw(const DrawInputs& state, const SystemValues& sys, const Draw& dr
         refuse_indexed("has no instances", at);
 
     const bool indexed = draw.index_type != IndexType::None;
-    uint32_t max_indices = 0;
     if (indexed) {
         const uint32_t size = index_size(draw.index_type);
-        if (!valid_gpu_range(state.index_buffer.iova, state.index_buffer.byte_size, size))
+        // No bytes is no buffer: Turnip's null index buffer, VA 0 and MAX_INDICES 0.
+        if ((state.index_buffer.iova || state.index_buffer.byte_size) &&
+            !valid_gpu_range(state.index_buffer.iova, state.index_buffer.byte_size, size))
             refuse_indexed("index buffer is not a range aligned to its index size below 2^48", at);
         if (state.index_buffer.byte_size / size > 0xffffffffull)
             refuse_indexed("index buffer holds more indices than MAX_INDICES", at);
-        max_indices = uint32_t(state.index_buffer.byte_size / size);
     }
 
     if (draw.indirect) {
@@ -375,12 +369,10 @@ void check_draw(const DrawInputs& state, const SystemValues& sys, const Draw& dr
     // system device with API validation: a triangle list of four, a line list of three and
     // a triangle strip of two complete without error). The PC drops the incomplete
     // primitive, as it does for Turnip.
-    if (!indexed) {
-        if (draw.first_index)
-            refuse_indexed("is not indexed but names a first index", at);
-    } else if (uint64_t(draw.first_index) + draw.vertex_count > max_indices) {
-        refuse_indexed("index count runs past the index buffer", at);
-    }
+    // Nor is an index count past the buffer: MAX_INDICES bounds the index DMA, and what is past it reads 0
+    // (Turnip's tu_CmdBindIndexBuffer2KHR states the bound and tu_CmdDrawIndexed never compares the count to it).
+    if (!indexed && draw.first_index)
+        refuse_indexed("is not indexed but names a first index", at);
 }
 
 Plan plan_layout(const VertexState& state)
@@ -403,7 +395,6 @@ Plan plan_layout(const VertexState& state)
         plan.layout.constant_step |= uint32_t(buffer.step_function == StepFunction::Constant) << i;
     }
 
-    plan.layout.uses.reserve(size_t(std::ranges::count(state.attributes, true, &VertexAttribute::enabled)));
     for (uint32_t i = 0; i < kMaxAttributes; ++i) {
         const VertexAttribute& attr = state.attributes[i];
         if (!attr.enabled)
@@ -430,7 +421,6 @@ Plan plan_layout(const VertexState& state)
             refuse(attr_name(i) + " used_mask names more than four components");
         plan.writemask[i] = uint8_t(mask);
         plan.slot_count = std::max(plan.slot_count, i + 1);
-        plan.layout.uses.push_back({uint8_t(i), uint8_t(attr.buffer_index), uint32_t(attribute_end(attr, info))});
     }
 
     const SystemValues& sys = state.system_values;
@@ -529,17 +519,15 @@ void encode_fetch_buffers(detail::PacketWriter w, const FetchLayout& layout,
     for (uint32_t bits = layout.buffers; bits; bits &= bits - 1) {
         const uint32_t i = uint32_t(std::countr_zero(bits));
         const BufferRange& buffer = buffers[i];
-        if (!buffer.iova || !buffer.byte_size || buffer.iova >= kIovaLimit ||
-            buffer.byte_size > kIovaLimit - buffer.iova)
-            refuse(vb_name(i) + " is not a non-empty range below 2^48");
-        if (buffer.byte_size > 0xffffffffu)
-            refuse(vb_name(i) + " is longer than the 32-bit VFD_FETCH_SIZE");
+        // An empty range is Turnip's null vertex buffer (tu_CmdBindVertexBuffers2: base 0, size 0): every fetch reads 0.
+        if ((buffer.iova || buffer.byte_size) &&
+            (!buffer.iova || !buffer.byte_size || buffer.iova >= kIovaLimit ||
+             buffer.byte_size > kIovaLimit - buffer.iova))
+            refuse(vb_name(i) + " is not a range below 2^48");
         if (buffer.stride > kMaxStride)
             refuse(vb_name(i) + " stride does not fit VFD_BINDING_STRIDE");
     }
-    for (const FetchLayout::Use& use : layout.uses)
-        if (use.end > buffers[use.buffer].byte_size)
-            refuse(attr_name(use.attribute) + " ends past its " + vb_name(use.buffer));
+    // An attribute may end past its buffer: VFD_VERTEX_BUFFER_SIZE clamps the fetch (check_draw).
 
     const uint32_t count = uint32_t(std::bit_width(layout.buffers));
     for (uint32_t i = 0; i < count; ++i) {
@@ -547,7 +535,7 @@ void encode_fetch_buffers(detail::PacketWriter w, const FetchLayout& layout,
         if (layout.buffers >> i & 1) {
             const BufferRange& buffer = buffers[i];
             w.registers(reg, std::array<uint32_t, 3>{low(buffer.iova), high(buffer.iova),
-                                                       uint32_t(buffer.byte_size)});
+                                                       uint32_t(std::min<uint64_t>(buffer.byte_size, UINT32_MAX))});
             w.registers(reg + 3, std::array<uint32_t, 1>{layout.constant_step >> i & 1 ? 0u : buffer.stride});
         } else {
             w.registers(reg, std::array<uint32_t, 3>{0, 0, 0});
@@ -739,7 +727,7 @@ bool store(VfdRegisters& image, uint32_t reg, uint32_t value)
 }
 
 // The rules of a register image: every field fits, every fetch a decode can
-// make starts in a binding that is a non-empty range below 2^48.
+// make starts in a binding that is a range below 2^48, or in the null one.
 bool check_image(const VfdRegisters& regs, std::string* error)
 {
     if (regs.cntl[0] & ~0x3f3fu)
@@ -776,8 +764,8 @@ bool check_image(const VfdRegisters& regs, std::string* error)
         if ((decode.instr & (1u << 17)) && !decode.step_rate)
             return fail(error, name + " is instanced with a step rate of zero");
         const VfdRegisters::Binding& binding = regs.binding[decode.instr & 0x1fu];
-        if (!binding.base || binding.base >= kIovaLimit || !binding.size ||
-            binding.size > kIovaLimit - binding.base)
+        if ((binding.base || binding.size) &&
+            (!binding.base || binding.base >= kIovaLimit || !binding.size || binding.size > kIovaLimit - binding.base))
             return fail(error, name + " fetches a binding that is not a range below 2^48");
         if (binding.stride > kMaxStride)
             return fail(error, name + " binding stride does not fit VFD_BINDING_STRIDE");
@@ -1015,14 +1003,11 @@ bool decode_vfd_stream(std::span<const uint32_t> words, VfdStream& stream, std::
             const uint32_t base = multi ? 3 : indirect ? 1 : 4;
             draw.index_address = qword(p + base);
             draw.max_indices = p[base + 2];
-            if (!draw.max_indices)
-                return d.refuse(name + ": MAX_INDICES is zero");
-            if (!draw.index_address || draw.index_address >= kIovaLimit ||
-                draw.index_address % draw.index_bytes)
+            if (!draw.max_indices != !draw.index_address)
+                return d.refuse(name + ": MAX_INDICES is zero without a null index buffer, or the other way round");
+            if (draw.index_address >= kIovaLimit || draw.index_address % draw.index_bytes)
                 return d.refuse(name + ": the index buffer IOVA is not aligned to its index size "
                                       "below 2^48");
-            if (!indirect && uint64_t(draw.first_index) + draw.count > draw.max_indices)
-                return d.refuse(name + ": the index count runs past MAX_INDICES");
         }
         if (indirect) {
             draw.args_address = qword(p + (indexed ? 4 : 1) + (multi ? 2 : 0));
@@ -1318,14 +1303,16 @@ bool simulate_draw(const VfdStream& stream, size_t draw_index, const VertexMemor
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t index = first + i;
             if (draw.indexed) {
-                if (index >= draw.max_indices)
-                    return abort(error, "the index fetch runs past MAX_INDICES");
-                const uint8_t* data = locate(memory, draw.index_address + uint64_t(index) *
-                                                                 draw.index_bytes,
-                                             draw.index_bytes, "the index fetch", error);
-                if (!data)
-                    return false;
-                index = read_le(data, draw.index_bytes);
+                if (index >= draw.max_indices) {
+                    index = 0;   // MAX_INDICES: an index past it reads 0 and touches no memory
+                } else {
+                    const uint8_t* data = locate(memory, draw.index_address + uint64_t(index) *
+                                                                     draw.index_bytes,
+                                                 draw.index_bytes, "the index fetch", error);
+                    if (!data)
+                        return false;
+                    index = read_le(data, draw.index_bytes);
+                }
                 if ((regs.pc_cntl & 1u) && index == regs.restart_index) {
                     if (records->size() >= max_records)
                         return abort(error, "the draw makes more vertices than max_records");

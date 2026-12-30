@@ -593,6 +593,13 @@ struct ChunkAttempt {
 };
 struct OptionalGmemUnavailable {};
 
+// A draw that no packets can be built for, by its scan. The pass is encoded again without it (encode_pass).
+struct DrawScan;
+struct DrawRefused {
+    const DrawScan* scan;
+    std::string reason;
+};
+
 tiler::GpuRange tile_range(gfx::GpuRange view) { return {view.iova, view.bytes}; }
 
 bool overlap(gfx::GpuRange a, gfx::GpuRange b)
@@ -1430,15 +1437,20 @@ void vertex_fetch(Fetched& result, const Commands& commands, const Draw& draw, c
         bound |= 1u << index;
         const auto& binding = draw.vertex->buffers.at(index);
         const auto stride = vertex_stride(pipeline, *draw.vertex, index);
-        if (!stride && input.layout.step != vfd::StepFunction::Constant)
+        const auto view = range(binding);
+        if (!stride && input.layout.step != vfd::StepFunction::Constant && view.bytes)
             throw std::invalid_argument("missing dynamic vertex buffer stride");
         result.strides[index] = stride.value_or(0);
         if (draw.recorded && draw.recorded->own_buffers)
             continue;
+        if (!view.bytes) {
+            // Nothing is bound: the attribute reads 0, as from Turnip's null vertex buffer (tu_CmdBindVertexBuffers2).
+            buffers[index] = {0, 0, stride.value_or(0)};
+            continue;
+        }
         reach(binding);
         if (same_buffers)
             continue;
-        const auto view = range(binding);
         buffers[index] = {view.iova, view.bytes, stride.value_or(0)};
     }
     if (draw.recorded) {
@@ -1450,9 +1462,12 @@ void vertex_fetch(Fetched& result, const Commands& commands, const Draw& draw, c
     vfd::DrawInputs inputs{.primitive_restart = draw.primitive_restart,
                            .provoking_vertex_last = draw.provoking_vertex_last};
     if (draw.command.index_type != vfd::IndexType::None) {
-        const auto indices = range(draw.index_buffer);
-        inputs.index_buffer = {indices.iova, indices.bytes};
-        reach(draw.index_buffer);
+        // A null buffer has no index to read: every index is 0 (Turnip's null index buffer, VA 0 and MAX_INDICES 0).
+        const uint32_t size = draw.command.index_type == vfd::IndexType::UInt16 ? 2 : 4;
+        if (const auto indices = range(draw.index_buffer); indices.bytes >= size) {
+            inputs.index_buffer = {indices.iova, indices.bytes};
+            reach(draw.index_buffer);
+        }
     }
     if (draw.command.indirect) {
         const auto args = range(draw.indirect_args);
@@ -1712,6 +1727,20 @@ void inspect_draw(DrawScan& result, StageTables& tables, Device& device, Command
         throw std::out_of_range(with_pipeline_names(base, e.what()));
     } catch (const std::runtime_error& e) {
         throw std::runtime_error(with_pipeline_names(base, e.what()));
+    }
+}
+
+// Refuses what emit_rop() and emit_viewports() would.
+void check_rop(const Draw& draw, const RenderPass& pass, const Pipeline& pipeline)
+{
+    try {
+        const auto state = rop_state(draw, pass, pipeline, false);
+        a830::detail::StateBlockWriter block(owned_by<RegisterSource::Raster>);
+        rop::emit_rop_state(block.packets(), state, rop::kRopAllGroups);
+        if (draw.state.other_viewports && pipeline.shaders->writes_viewport())
+            rop::emit_viewport_array(block.packets(), state, *draw.state.other_viewports);
+    } catch (const std::invalid_argument& e) {
+        throw std::invalid_argument(with_pipeline_names(pipeline, e.what()));
     }
 }
 
@@ -3058,7 +3087,7 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
         recorded_call.reset();
         recorded_copies.truncate(0);
     };
-    for (size_t i = 0; i < draws.size(); ++i) {
+    for (size_t i = 0; i < draws.size(); ++i) try {
         const auto trace_begin_word = stream.words.size();
         const auto& draw = draws[i];
         if (!draw.recorded || draw.barrier_before_scope ||
@@ -3344,6 +3373,10 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
             fitting_draws = i + 1;
         else if (words > ib_limit)
             throw ChunkTooLarge{fitting_draws};
+    } catch (const std::invalid_argument& e) {
+        throw DrawRefused{&scans[i], e.what()};
+    } catch (const std::out_of_range& e) {
+        throw DrawRefused{&scans[i], e.what()};
     }
     end_recorded();
     if (open_visibility_slot >= 0) {
@@ -5583,6 +5616,17 @@ size_t RenderCommands::draw_count() const
     return commands_ ? commands_->draw_count : 0;
 }
 
+size_t RenderCommands::refused_draws() const
+{
+    return commands_ ? commands_->refused_draws : 0;
+}
+
+const std::string& RenderCommands::refusal() const
+{
+    static const std::string none;
+    return commands_ ? commands_->refusal : none;
+}
+
 void RenderWorkerStats::record(const RenderCommands& commands)
 {
     draws += commands.draw_count();
@@ -6566,23 +6610,71 @@ private:
 
 } // namespace
 
+// The draws without the refused ones, by index in the pass. A barrier in front of a refused draw goes to the next one.
+struct DirectRenderEngine::Refusals {
+    std::vector<size_t> draws; // sorted
+    std::string first;         // why the first found was refused
+
+    std::vector<Draw> without(std::span<const Draw> all, uint32_t& trailing_barrier) const
+    {
+        std::vector<Draw> kept;
+        kept.reserve(all.size() - draws.size());
+        uint32_t barrier = 0;
+        for (size_t i = 0, next = 0; i < all.size(); ++i) {
+            if (next < draws.size() && draws[next] == i) {
+                barrier |= all[i].barrier_before_scope;
+                ++next;
+                continue;
+            }
+            kept.push_back(all[i]);
+            kept.back().barrier_before_scope |= std::exchange(barrier, 0u);
+        }
+        trailing_barrier |= barrier;
+        return kept;
+    }
+
+    // `found`: indices among the draws that were kept.
+    Refusals with(std::span<const size_t> found, std::string reason) const
+    {
+        Refusals result{draws, first.empty() ? std::move(reason) : first};
+        for (size_t index : found) {
+            for (size_t refused : draws) // back to its index in the pass
+                index += refused <= index;
+            result.draws.push_back(index);
+        }
+        std::ranges::sort(result.draws);
+        return result;
+    }
+};
+
 RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool allow_empty_elision,
-                                              bool allow_color_gmem)
+                                              bool allow_color_gmem, const Refusals* refusals)
 {
+    // Metal has no error for a draw it cannot make sense of, and Turnip none at all: such a draw is lost and the rest
+    // of its command buffer is not.
+    uint32_t trailing_barrier = input.trailing_barrier_scope();
+    std::vector<Draw> kept;
+    if (refusals)
+        kept = refusals->without(input.draws(), trailing_barrier);
+    const auto input_draws = refusals ? std::span<const Draw>(kept) : input.draws();
     trace_.refresh_controls();
     const uint32_t ablate = trace_.ablate_mask();
     RenderCommands result;
     result.commands_ = std::make_shared<Commands>();
     auto& commands = *result.commands_;
+    if (refusals) {
+        commands.refused_draws = refusals->draws.size();
+        commands.refusal = refusals->first;
+    }
     commands.device = device_;
-    commands.draw_count = input.draws().size();
+    commands.draw_count = input_draws.size();
     commands.allow_empty_elision = allow_empty_elision;
     StagedDraws staged_draws;
     const StageResources* previous[2] = {};
     bool staged_snapshot[2] = {};
     uint64_t snapshots = 0;
-    for (size_t i = 0; i < input.draws().size(); ++i) {
-        const auto& draw = input.draws()[i];
+    for (size_t i = 0; i < input_draws.size(); ++i) {
+        const auto& draw = input_draws[i];
         for (auto stage : {RenderStage::Vertex, RenderStage::Fragment}) {
             const auto& textures = draw.bindings(stage).textures;
             auto& staged = staged_snapshot[size_t(stage)];
@@ -6599,7 +6691,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
                 auto backing = *texture;
                 if (auto upload = stage_a8(backing)) {
                     staged = true;
-                    staged_draws.set_texture(input.draws(), i, stage, slot, std::move(backing));
+                    staged_draws.set_texture(input_draws, i, stage, slot, std::move(backing));
                     commands.texture_uploads.push_back(std::move(*upload));
                 }
             }
@@ -6612,7 +6704,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
     const auto area = tiler::pass_detail::area(native);
     if (!tiler::plan(native))
         throw std::invalid_argument("invalid direct render pass");
-    if (drop_unused_memoryless(commands, pass, input.draws()))
+    if (drop_unused_memoryless(commands, pass, input_draws))
         native = native_pass(pass);
     if (const auto& rates = pass.rates; rates.texels.buffer) {
         if (pass.layers != 1 || pass.samples > ShadingRates::max_samples || !rates.width || !rates.height ||
@@ -6665,7 +6757,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
 
     // The draw keeps its original sampler (addressing, derivatives, LOD and
     // anisotropy). Only the image presented to the sampler changes.
-    auto draws = staged_draws.draws.empty() ? input.draws() : std::span<const Draw>(staged_draws.draws);
+    auto draws = staged_draws.draws.empty() ? input_draws : std::span<const Draw>(staged_draws.draws);
     StagedDraws converted;
     for (size_t j = 0; j < draws.size(); ++j) {
         const auto& draw = draws[j];
@@ -6701,12 +6793,36 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
     const bool estimate_color_traffic = allow_color_gmem && pass.mode == Mode::Automatic &&
         !pass.prefer_gmem && !pass.latency_sensitive && !pass.depth && !pass.stencil && pass.samples == 1 &&
         draws.size() >= 5;
+    std::vector<size_t> refused;
+    std::string refusal;
+    const auto refuse = [&](size_t i, const char* reason) {
+        if (refused.empty())
+            refusal = reason;
+        refused.push_back(i);
+    };
     for (size_t i = 0; i < draws.size(); ++i) {
         const auto& draw = draws[i];
-        const auto last = scratch.last_draws.replace(&commands.pipeline(draw.pipeline), i);
-        inspect_draw(scans[i], scratch.tables, *device_, commands, pass, draw, ablate, estimate_color_traffic,
-                     last ? &draws[*last] : nullptr, last ? &scans[*last] : nullptr);
+        auto last = scratch.last_draws.replace(&commands.pipeline(draw.pipeline), i);
+        if (last && std::ranges::binary_search(refused, *last))
+            last.reset(); // Its scan was left half done.
+        try {
+            inspect_draw(scans[i], scratch.tables, *device_, commands, pass, draw, ablate, estimate_color_traffic,
+                         last ? &draws[*last] : nullptr, last ? &scans[*last] : nullptr);
+            if (refusals) // One was refused behind its scan: find the others like it at once.
+                check_rop(draw, pass, scans[i].variant ? *scans[i].variant : commands.pipeline(draw.pipeline));
+        } catch (const std::invalid_argument& e) {
+            refuse(i, e.what());
+        } catch (const std::out_of_range& e) {
+            refuse(i, e.what());
+        }
     }
+    const auto again = [&] {
+        const auto more = (refusals ? *refusals : Refusals{}).with(refused, std::move(refusal));
+        result.commands_.reset();
+        return encode_pass(input, allow_empty_elision, allow_color_gmem, &more);
+    };
+    if (!refused.empty())
+        return again();
 
     const auto mode = select_mode(*device_, commands, pass, native, draws, scans, ablate,
                                   estimate_color_traffic && !visibility);
@@ -6723,7 +6839,7 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
     commands.trace_options = trace_.pass_options();
     commands.trace_pass = trace_pass(pass, mode, draws, commands.trace_options, commands.mode_reason);
     if (commands.trace_options.images_requested && commands.trace_pass)
-        commands.image_capture = build_image_capture_plan(commands, input.pass(), input.draws(),
+        commands.image_capture = build_image_capture_plan(commands, input.pass(), input_draws,
                                                           draws, mode, commands.trace_pass);
     // A backing replacement changes the feedback check even if the shader
     // resources are identical. Both staging paths install a copy hook.
@@ -6736,7 +6852,6 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
     native.colors = staged.colors;
     native.depth = staged.depth;
     native.stencil = staged.stencil;
-    const uint32_t trailing_barrier = input.trailing_barrier_scope();
     const VisibilityPlan* plan = visibility ? &*visibility : nullptr;
     auto lrz_reason = inspect_lrz(commands, pass, native, draws, scans, commands.lrz_write_draws);
     std::optional<lrz::Layout> lrz_layout;
@@ -6767,14 +6882,17 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
                 split_pass(*device_, scratch, commands, pass, native, mode, draws, scans, ablate, plan,
                            trailing_barrier, attempt);
             } else {
-                throw std::length_error(input.draws().empty() ?
+                throw std::length_error(input_draws.empty() ?
                     "render clears exceed the PianoA830 submission capacity" :
                     "one draw exceeds the PianoA830 render submission capacity");
             }
         }
     } catch (const OptionalGmemUnavailable&) {
         result.commands_.reset();
-        return encode_pass(input, allow_empty_elision, false);
+        return encode_pass(input, allow_empty_elision, false, refusals);
+    } catch (DrawRefused& e) {
+        refuse(size_t(e.scan - scans.data()), e.reason.c_str());
+        return again();
     }
     commands.lrz_reason = lrz_reason;
     append_edge_stores(*device_, commands);

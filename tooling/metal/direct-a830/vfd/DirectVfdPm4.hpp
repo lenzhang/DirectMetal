@@ -33,10 +33,10 @@
 // VFD_RENDER_MODE, thread control, markers or visibility: the pass framing
 // and the tile engine own those.
 //
-// Nothing is encoded before the whole state is proved: IOVAs are non-zero and
-// below 2^48, and index buffers are aligned to their index size. Draws with
-// CPU-known bounds prove their vertex fetches. Metal draws with GPU-read
-// indices or indirect arguments use MAX_INDICES and VFD_FETCH_SIZE at execution.
+// Nothing is encoded before the whole state is proved: IOVAs are below 2^48, and
+// index buffers are aligned to their index size. What a draw reads past its index
+// buffer or a vertex buffer is not refused: MAX_INDICES and VFD_FETCH_SIZE bound the
+// fetches and the reads past them give 0. A buffer of no bytes is null (IOVA 0).
 
 #include <array>
 #include <cstdint>
@@ -282,13 +282,8 @@ struct ShaderRegisters {
 //    system values and which buffers are bound with what step function; not on their ranges or strides, nor on
 //    a draw. What the other two parts need of it is returned: a pipeline encodes its layout once.
 struct FetchLayout {
-    struct Use {
-        uint8_t attribute, buffer;
-        uint32_t end; // Bytes of the buffer the attribute's first fetch needs.
-    };
     uint32_t buffers = 0;       // Bit n: vertex buffer n is bound.
     uint32_t constant_step = 0; // Bit n: with StepFunction::Constant.
-    std::vector<Use> uses;
 };
 FetchLayout encode_fetch_layout(detail::PacketWriter out, const VertexState& state,
                                 const ShaderRegisters* registers = nullptr);

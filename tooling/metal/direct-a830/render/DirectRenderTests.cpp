@@ -3735,17 +3735,11 @@ void video_textures(std::span<const uint8_t> library)
     RenderEncoder encoder(pass);
     encoder.set_pipeline(f.engine.create_render_pipeline(descriptor));
     encoder.fragment().samplers[1] = tex::SamplerSpec{};
-    bool refused = false;
-    try {
-        const auto layout = tex::TextureLayout::create({.format = tex::Format::ycbcr8_420_2p, .width = 64, .height = 32,
-            .linear_import = tex::LinearImport{.row_pitch = 64, .chroma_offset = 2048, .chroma_pitch = 64}});
-        encoder.set_texture(RenderStage::Fragment, 3, SampledTexture{{f.engine.allocate(4096)}, layout, {}});
-        encoder.draw({.vertex_count = 3, .instance_count = 1});
-        f.engine.encode(encoder);
-    } catch (const std::invalid_argument&) {
-        refused = true;
-    }
-    require(refused, "a video image has no texture descriptor");
+    const auto layout = tex::TextureLayout::create({.format = tex::Format::ycbcr8_420_2p, .width = 64, .height = 32,
+        .linear_import = tex::LinearImport{.row_pitch = 64, .chroma_offset = 2048, .chroma_pitch = 64}});
+    encoder.set_texture(RenderStage::Fragment, 3, SampledTexture{{f.engine.allocate(4096)}, layout, {}});
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    require(f.engine.encode(encoder).refused_draws() == 1, "a video image has no texture descriptor");
 }
 
 // Metal binds 31 textures per stage (the Apple1 to Apple3 limit): every index reaches its descriptor, a
@@ -6714,7 +6708,7 @@ void tessellation(std::span<const uint8_t> library)
         require(patch_draws() == before + 10, "every patch draw with a count is drawn");
     }
 
-    // 4. A pipeline and a draw of different kinds are refused before any command is built.
+    // 4. A draw of another kind than its pipeline is left out of the pass.
     for (const bool patch : {false, true}) {
         auto pass = pass_of();
         RenderEncoder encoder(pass);
@@ -6723,13 +6717,8 @@ void tessellation(std::span<const uint8_t> library)
             encoder.draw_patches({.vertex_count = 1, .instance_count = 1}, {.factors = {factors}});
         else
             encoder.draw({.vertex_count = 3, .instance_count = 1});
-        bool refused = false;
-        try {
-            f.engine.encode(encoder);
-        } catch (const std::exception&) {
-            refused = true;
-        }
-        require(refused, "patch pipelines draw patches, and only they do");
+        const auto commands = f.engine.encode(encoder);
+        require(commands.refused_draws() == 1 && !commands.draw_count(), "patch pipelines draw patches, and only they do");
     }
 
     // 5. Vertex amplification: one draw per amplification, as without patches.
@@ -7863,12 +7852,8 @@ void fragment_storage_textures(std::span<const uint8_t> library)
             return f.engine.encode(encoder);
         };
         const auto refused = [&](const SampledTexture* texture, std::string_view why) {
-            try {
-                (void)encode(texture);
-            } catch (const std::exception& error) {
-                return std::string_view(error.what()).find(why) != std::string_view::npos;
-            }
-            return false;
+            const auto commands = encode(texture);
+            return commands.refused_draws() == 1 && commands.refusal().find(why) != std::string::npos;
         };
         const SampledTexture written{{image.buffer}, layout, {}, 0, true};
         const auto commands = encode(&written);
@@ -17657,14 +17642,14 @@ void encode_hotpath(std::span<const uint8_t> library)
         require(!packets(vfd_words).empty(), "encoded VFD stream passes AdrenoPM4Plan");
 
         auto bad = vs;
-        bad.draws[0].vertex_count = 99;
+        bad.draws[0].instance_count = 0;
         bool refused = false;
         try {
             (void)vfd::encode_vfd_stream(bad);
         } catch (const std::invalid_argument&) {
             refused = true;
         }
-        require(refused, "vfd::encode_vfd_stream must still refuse an index count past its index buffer");
+        require(refused, "vfd::encode_vfd_stream must still refuse a draw without instances");
         std::fprintf(stderr, "encode-hotpath vfd: words=%zu new_calls=%llu new_bytes=%llu\n",
                      vfd_words.size(), (unsigned long long)vfd_calls, (unsigned long long)vfd_bytes);
 #if defined(PIANO_RENDER_TEST_COUNT_NEW)
@@ -18601,7 +18586,7 @@ void fragmentless(std::span<const uint8_t> library)
                 "C ABI must reject fragment constants when fragment stage is absent");
     }
 
-    // 7. Per-draw encode failure must carry the failing pipeline's (vs=... fs=...) names.
+    // 7. The refusal of a draw must carry the failing pipeline's (vs=... fs=...) names.
     {
         PipelineDescriptor mismatch_desc = s8_desc;
         mismatch_desc.formats.color_formats[0] = uint32_t(rop::PixelFormat::RGBA8Unorm);
@@ -18615,16 +18600,101 @@ void fragmentless(std::span<const uint8_t> library)
         enc.vertex().buffers[0] = {verts};
         enc.vertex().buffers[1] = {uniforms};
         enc.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
-        std::string message;
-        try {
-            (void)engine.encode(enc);
-        } catch (const std::invalid_argument& e) {
-            message = e.what();
-        }
+        const std::string message = engine.encode(enc).refusal();
         require(message.find("color format differs from the pass") != std::string::npos &&
                 message.find("(vs=quad_vs fs=none)") != std::string::npos,
                 "fragmentless draw encode error must include reason and (vs=quad_vs fs=none)");
     }
+}
+
+// A draw no packets can be built for loses itself: the pass has the packets it would have without it, whether the scan
+// or the encoding finds it, and a barrier in front of it stays in front of the draw behind it.
+void refused_draws(std::span<const uint8_t> library)
+{
+    enum class Kind { Good, Format, Fill, Scissor };
+    using enum Kind;
+    Fixture f;
+    f.transport->set_record_draws(true);
+    const auto good = f.engine.create_render_pipeline(pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::BGRA8Unorm));
+    const auto other = f.engine.create_render_pipeline(pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::RGBA8Unorm));
+    const auto target = f.engine.allocate(64 * 64 * 4);
+    const auto encode = [&](std::span<const Kind> draws, size_t barrier_before = SIZE_MAX) {
+        RenderPass pass{.width = 64, .height = 64, .mode = Mode::Sysmem};
+        pass.colors[0] = color(target, 64 * 4);
+        RenderEncoder encoder(pass);
+        f.bind(encoder, good);
+        for (size_t i = 0; i < draws.size(); ++i) {
+            encoder.set_pipeline(draws[i] == Format ? other : good);
+            encoder.state().rasterizer.triangle_fill_mode = rop::TriangleFillMode(draws[i] == Fill ? 7 : 0);
+            encoder.state().scissor = rop::ScissorRect{0, 0, draws[i] == Scissor ? -1 : int32_t(i + 1), 64};
+            if (i == barrier_before)
+                encoder.memory_barrier(PIANO_RENDER_BARRIER_RENDER_TARGETS);
+            encoder.draw({.vertex_count = 3, .instance_count = 1});
+        }
+        return f.engine.encode(encoder);
+    };
+    const auto scissors = [&](const RenderCommands& commands) {
+        std::vector<uint32_t> widths;
+        for (const auto& registers : draw_registers(commands.streams().front()))
+            widths.push_back(registers.at(0x8240 + 1) & 0xffff);
+        return widths;
+    };
+    const auto whole = scissors(encode(std::array{Good, Good, Good, Good, Good}));
+    require(whole.size() == 5, "five good draws are five draws");
+    for (const auto& [draws, kept] : std::initializer_list<std::pair<std::vector<Kind>, std::vector<size_t>>>{
+             {{Good, Good, Good, Good, Good}, {0, 1, 2, 3, 4}},
+             {{Good, Format, Good, Good, Good}, {0, 2, 3, 4}},
+             {{Good, Good, Fill, Good, Good}, {0, 1, 3, 4}},
+             {{Format, Fill, Good, Scissor, Format}, {2}},
+             {{Fill, Good, Fill, Good, Fill}, {1, 3}},
+             {{Good, Fill, Format, Scissor, Good}, {0, 4}}}) {
+        const auto commands = encode(draws);
+        std::vector<uint32_t> expected;
+        for (const size_t i : kept)
+            expected.push_back(whole[i]);
+        require(scissors(commands) == expected, "a pass keeps every draw but the refused ones");
+        require(commands.refused_draws() == draws.size() - kept.size(), "every refused draw is counted");
+        require(commands.refusal().empty() == (kept.size() == draws.size()), "a refusal has its reason");
+        f.submit(commands);
+    }
+    const auto none = encode(std::array{Format, Fill});
+    require(none.refused_draws() == 2 && !none.draw_count(), "a pass may lose every draw it has");
+    f.submit(none);
+    // {Good, Fill, Good} with the barrier in front of the refused draw against {Good, Good} with it in front of the second.
+    const auto barriers = [&](const RenderCommands& commands) {
+        size_t count = 0;
+        for (const auto& packet : packets(commands.streams().front().rendering))
+            count += !packet.register_write && packet.id == CP_EVENT_WRITE7;
+        return count;
+    };
+    require(barriers(encode(std::array{Good, Fill, Good}, 1)) == barriers(encode(std::array{Good, Good}, 1)),
+            "the barrier of a refused draw goes to the next draw");
+    require(barriers(encode(std::array{Good, Fill, Good}, 1)) > barriers(encode(std::array{Good, Fill, Good})),
+            "that barrier is in the stream");
+    require(barriers(encode(std::array{Good, Good, Fill}, 2)) > barriers(encode(std::array{Good, Good, Fill})),
+            "the barrier of a refused last draw ends the pass");
+
+    // What a buffer does not hold reads 0: no buffer, a tail shorter than the attribute, indices past the end.
+    RenderPass pass{.width = 64, .height = 64, .mode = Mode::Sysmem};
+    pass.colors[0] = color(target, 64 * 4);
+    RenderEncoder encoder(pass);
+    f.bind(encoder, good);
+    const auto vertices = encoder.vertex().buffers[0];
+    const vfd::Draw indexed{.index_type = vfd::IndexType::UInt16, .vertex_count = 300, .instance_count = 1};
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    encoder.draw(indexed, {f.engine.allocate(64), 60});
+    encoder.draw(indexed, {});
+    encoder.vertex().buffers[0] = {vertices.buffer, vertices.buffer.size() - 4};
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    encoder.vertex().buffers[0] = {};
+    encoder.draw({.vertex_count = 3, .instance_count = 1});
+    const auto commands = f.engine.encode(encoder);
+    require(!commands.refused_draws() && commands.draw_count() == 5, "short and missing buffers draw");
+    const auto registers = draw_registers(commands.streams().front());
+    require(registers.size() == 5 && registers[3].at(vfd::kRegVfdVertexBuffer + 2) == 4 &&
+            !registers[4].at(vfd::kRegVfdVertexBuffer) && !registers[4].at(vfd::kRegVfdVertexBuffer + 2),
+            "the fetch is bounded by what is there");
+    f.submit(commands);
 }
 
 void memory_barrier(std::span<const uint8_t> library)
@@ -18860,6 +18930,7 @@ int main(int argc, char* argv[])
             else if (scenario == "recorded-after-pass") recorded_after_pass(library);
             else if (scenario == "fragment-subgroups") fragment_subgroups(library);
             else if (scenario == "fragment-storage-textures") fragment_storage_textures(library);
+            else if (scenario == "refused-draws") refused_draws(library);
             else if (scenario == "argument-cubic-pairs") argument_cubic_pairs(library);
             else if (scenario == "argument-texture-shapes") argument_texture_shapes(library);
             else if (scenario == "function-tables") function_tables(library);

@@ -428,6 +428,8 @@ struct Commands {
     std::optional<LrzReason> lrz_reason; // Render passes only.
     size_t lrz_write_draws = 0; // The draws, from the pass's first, that may feed LRZ.
     size_t draw_count = 0;
+    size_t refused_draws = 0; // left out of the pass, with the reason of the first
+    std::string refusal;
     std::vector<ColorOutput> colors;
     std::vector<Access> transfer_accesses;
     std::vector<std::function<void()>> before, after;

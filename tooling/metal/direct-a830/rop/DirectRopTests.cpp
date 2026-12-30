@@ -1312,7 +1312,7 @@ void test_rasterizer()
 {
     const CullMode culls[] = {CullMode::None, CullMode::Front, CullMode::Back};
     const Winding windings[] = {Winding::Clockwise, Winding::CounterClockwise};
-    const TriangleFillMode fills[] = {TriangleFillMode::Fill, TriangleFillMode::Lines};
+    const TriangleFillMode fills[] = {TriangleFillMode::Fill, TriangleFillMode::Lines, TriangleFillMode::Points};
     for (CullMode cull : culls) {
         for (Winding winding : windings) {
             for (TriangleFillMode fill : fills) {
@@ -1335,7 +1335,7 @@ void test_rasterizer()
                          "GRAS_CL_CNTL");
                     same(c.registers.zero_gb_scale_z, !gl, "decoded clip space");
                     for (uint32_t address : {0x8211u, 0x9306u, 0x930eu})
-                        same(c.stream.word(address), fill == TriangleFillMode::Fill ? 3u : 2u,
+                        same(c.stream.word(address), fill == TriangleFillMode::Fill ? 3u : fill == TriangleFillMode::Lines ? 2u : 1u,
                              "polygon mode");
                     same(c.stream.word(0x9812), 2u, "PC degenerate raster mode");
                     same(c.registers.cull_front, cull == CullMode::Front, "decoded front cull");
@@ -1344,8 +1344,8 @@ void test_rasterizer()
                     same(c.registers.near_clip_disabled, clip == DepthClipMode::Clamp, "near clip");
                     same(c.registers.far_clip_disabled, clip == DepthClipMode::Clamp, "far clip");
                     same(c.registers.polygon_mode,
-                         fill == TriangleFillMode::Fill ? HwPolygonMode::Triangles
-                                                        : HwPolygonMode::Lines, "decoded fill");
+                         fill == TriangleFillMode::Fill ? HwPolygonMode::Triangles :
+                         fill == TriangleFillMode::Lines ? HwPolygonMode::Lines : HwPolygonMode::Points, "decoded fill");
                     // Facing: top-left, top-right, bottom-left is clockwise on
                     // the framebuffer whatever the viewport's y flip does.
                     const auto at = [](double x, double y) {
@@ -2526,7 +2526,7 @@ void test_refusals()
         {"framebuffer height 16385", "in [1, 16384]", [](RopState& s) { s.framebuffer_height = 16385; }},
         {"cull mode 3", "not a Metal cull mode", [](RopState& s) { s.rasterizer.cull_mode = CullMode(3); }},
         {"winding 2", "not a Metal winding", [](RopState& s) { s.rasterizer.front_face_winding = Winding(2); }},
-        {"fill mode 2", "not a Metal triangle fill mode", [](RopState& s) { s.rasterizer.triangle_fill_mode = TriangleFillMode(2); }},
+        {"fill mode 3", "not a Metal triangle fill mode", [](RopState& s) { s.rasterizer.triangle_fill_mode = TriangleFillMode(3); }},
         {"depth clip mode 2", "not a Metal depth clip mode", [](RopState& s) { s.rasterizer.depth_clip_mode = DepthClipMode(2); }},
         {"depth plane mode 3", "depth plane mode", [](RopState& s) { s.rasterizer.depth_plane = DepthPlaneMode(3); }},
         {"depth compare 8", "not a Metal compare function", [](RopState& s) { s.depth_stencil.depth_compare_function = CompareFunction(8); }},
