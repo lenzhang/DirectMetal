@@ -63,7 +63,7 @@
  __attribute__((constructor)) static void freeWakeupInWindowServer() {
   if(strcmp(getprogname(),"WindowServer"))return;
   if(caPacingOff("no-ca-free-wakeup")){caPacingSay("free wakeup off (no-ca-free-wakeup)");return;}
-@@ -555,38 +591,57 @@
+@@ -555,38 +591,61 @@
   if(sysctlbyname("kern.bootargs",args,&size,nullptr,0))args[0]=0;
   const char *hz=strstr(args,"droidvm-display-hz=");
   const double refresh=1.0/(hz && atoi(hz+19)>=30 && atoi(hz+19)<=240?atoi(hz+19):120);
@@ -111,10 +111,14 @@
 +   const uint64_t raw=frameTime(self,frameSel);
 +   double rate=wakeRefreshOf(raw,gWakeTicksPerSecond);
 +   if(!(rate>0.0))rate=refresh;
-+   if(slot->frame.exchange(raw,std::memory_order_relaxed)!=raw)
++   // The panel's measured period moves by a few ticks from frame to frame: only another rate is worth a line.
++   const uint64_t said=slot->frame.load(std::memory_order_relaxed);
++   if((raw>said?raw-said:said-raw)>raw/100) {
++    slot->frame.store(raw,std::memory_order_relaxed);
 +    caPacingSay("free wakeup: display %u minimumFrameTime %llu, refresh %.3f ms",
 +                reinterpret_cast<unsigned(*)(id,SEL)>(objc_msgSend)(self,sel_registerName("displayId")),
 +                (unsigned long long)raw,rate*1e3);
++   }
 +   slot->refresh.store(rate,std::memory_order_relaxed);
 +  }
 +  const double rate=slot->refresh.load(std::memory_order_relaxed);
