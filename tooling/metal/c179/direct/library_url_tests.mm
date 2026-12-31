@@ -10,6 +10,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
+#include <mach/mach.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -19,6 +21,33 @@ static void check(bool ok, const char* what)
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok)
         ++failures;
+}
+
+static uint64_t footprint()
+{
+    task_vm_info_data_t info = {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS ? info.phys_footprint : 0;
+}
+
+// A universal metallib in the shape of QuartzCore's: one Apple GPU slice of `other` bytes (a hole in the file), then the
+// AIR slice, if there is one.
+static bool writeUniversal(NSString* path, uint32_t other, NSData* air)
+{
+    const uint32_t first = 4096, slices = air ? 2 : 1;
+    const uint32_t header[] = {0xcafebabe, slices, 0x01000013, 1, first, other, 12,
+                               0x01000017, 1, first + other, uint32_t(air.length), 4};
+    uint32_t file[12];
+    for (unsigned i = 0; i < 12; ++i)
+        file[i] = OSSwapHostToBigInt32(header[i]);
+    const int fd = open(path.fileSystemRepresentation, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd < 0)
+        return false;
+    const size_t head = 8 + slices * 20;
+    bool ok = pwrite(fd, file, head, 0) == ssize_t(head) && ftruncate(fd, off_t(first) + other) == 0;
+    if (air)
+        ok = ok && pwrite(fd, air.bytes, air.length, off_t(first) + other) == ssize_t(air.length);
+    return close(fd) == 0 && ok;
 }
 
 int main()
@@ -58,6 +87,23 @@ int main()
         check(!directLibraryURLBytes(nil, &error) && [error.domain isEqualToString:MTLLibraryErrorDomain] &&
               error.code == MTLLibraryErrorFileNotFound, "nil URL: MTLLibraryErrorDomain / FileNotFound");
         check(!directLibraryURLBytes(nil, nullptr), "nil URL without an error pointer");
+
+        // A universal file gives its AIR slice alone (2027-01-01: TextEdit's first scroll waited 100 ms for 188.6 MB of
+        // QuartzCore's default.metallib, of which 2.8 MB are the AIR slice, and the app then kept 180 MiB).
+        NSString* universal = [dir stringByAppendingPathComponent:@"universal.metallib"];
+        constexpr uint32_t other = 128u << 20;
+        check(writeUniversal(universal, other, payload), "fixture: a universal library with a 128 MiB Apple GPU slice");
+        error = nil;
+        const uint64_t base = footprint();
+        NSData* air = directLibraryURLBytes([NSURL fileURLWithPath:universal], &error);
+        const uint64_t held = footprint();
+        check([air isEqualToData:payload] && !error, "universal file: the AIR slice alone");
+        check(base && held < base + (8u << 20), "universal file: the other slices are not in memory");
+        check([payload writeToFile:universal atomically:NO] && [air isEqualToData:payload], "universal file: the slice does not depend on the file afterwards");
+        check(writeUniversal(universal, 65536, nil), "fixture: a universal library without an AIR slice");
+        error = nil;
+        NSData* none = directLibraryURLBytes([NSURL fileURLWithPath:universal], &error);
+        check(none.length == 4096 + 65536 && !error && !airSliceOfMetallib(none), "universal file without an AIR slice: whole, for the caller to refuse");
 
         // Parity with Apple's device for the URL forms Espresso uses, where this Mac has the system library.
         NSString* espresso = [[[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/Espresso.framework"] bundlePath]
