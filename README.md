@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.3.4" src="https://img.shields.io/badge/version-v1.3.4-1769aa"></a>
+  <a href="VERSION"><img alt="v1.3.5" src="https://img.shields.io/badge/version-v1.3.5-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 从窗口合成、浏览器绘图到 MLX 推理，这些工作负载共用同一套驱动。
 排查着色器问题可以从编译服务入手，排查画面异常则可以沿着命令缓冲区追踪 PM4 提交和最终显示输出。
 
-**v1.3.4** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
+**v1.3.5** 适用于已安装 UniXNU-piano 且 A830 用户客户端接口为 **ABI 6** 的系统。
 各路径的真机实测与主机验证范围见下文实测数据表。
 
 - **Direct 运行时**生成 Gen8 PM4 指令包。内核只在两次提交之间切换四条硬件环形队列，GMEM 渲染时为每个分块重放状态。
@@ -46,7 +46,7 @@ DirectMetal 将 Metal 渲染与计算命令直接提交给 Adreno 830，无需 V
 UniXNU-piano `v1.3.1` 及更早版本不检查这一点：在那些版本上单独换成别的版本的驱动，重启后会没有桌面，请不要运行下面的命令。`v1.3.2` 起会先检查，不受信任的包会被拒绝，不改动任何文件。
 
 目标系统需要支持增强包的 `piano-update`（自 `v1.0.0` 系列起内置纯 POSIX `sh` 解包，无需额外安装 Python 3.11+ 或 `zstd`）。
-从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.4) 下载 `directmetal-1.3.4-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
+从 [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.5) 下载 `directmetal-1.3.5-arm64e.tar.gz`、`directmetal.manifest.json` 和 `SHA256SUMS`，**放在同一目录** `./packs/`（旧版 `.tar.zst` 清单仍受兼容支持）。
 清单未签名，请核对 `SHA256SUMS` 中**清单文件**的摘要。预检成功后，第三行才会执行安装。
 
 ```sh
@@ -103,7 +103,7 @@ flowchart TB
 | ✅ | 网格与对象着色器（Mesh / Object） | 默认启用 `supportsMeshShaders`、`supportsMeshRenderDynamicLibraries` 与 `supportsFunctionPointersFromMesh`；支持直接、非整除部分对象线程组（`drawMeshThreads:` 边缘分块）与间接绘制，以及 Metal 3 / Metal 4 下 Object、Mesh、Fragment 三阶段的动态库与可见函数表（ICB 内网格绘制与网格顶点放大仍返回假）。 |
 | ✅ | 稀疏堆、稀疏纹理与 Placement Sparse | 默认启用 `supportsSparseHeaps`、`supportsSparseTextures` 与 `supportsPlacementSparse`（64 KiB 页块，着色器 `sparse_color::resident()` 由硬件直接回答，支持 Metal 3 资源状态编码器与 Metal 4 队列页映射更新）。 |
 | 🟡 | 光线追踪（Compute Raytracing） | 默认启用计算阶段 `supportsRaytracing`（BVH 构建、更新、复制、压缩、相交函数表与 Ray Query）；渲染阶段光线追踪（`supportsRaytracingFromRender`）与 `MTLHeap` 加速结构子分配仍返回假。 |
-| 🟡 | Apple1 · 手写与地图 | 返回真（仅主机验证，待平板验证）。PencilKit 等框架以 Apple1 判断帧缓冲读取；返回假时，书写中较早的笔迹会消失。VectorKit 随之选择的显式 imageblock 片元着色器与 `imageblockSampleLength` 渲染通道已实现（数据存放在隐藏的无内存颜色附件中）。带自有 imageblock 的 tile 函数仍不可用。 |
+| 🟡 | Apple1 · 手写与地图 | 返回真。平板实测：书写时较早的笔迹在 360 帧里没有一帧消失，地图（卫星图、混合图、整个地球）的 2,196 个命令缓冲区全部成功。PencilKit 等框架以 Apple1 判断帧缓冲读取；返回假时，书写中较早的笔迹会消失。VectorKit 随之选择的显式 imageblock 片元着色器与 `imageblockSampleLength` 渲染通道已实现（数据存放在隐藏的无内存颜色附件中）。带自有 imageblock 的 tile 函数仍不可用。 |
 | 🟡 | Apple4 / Apple5 · 背景模糊 | 两者均返回假。启用 Apple4 会使 Core Animation 选择计算着色器模糊，实测 **14.1 ms/帧**，片元着色器路径为 **4.1 ms/帧**。真机还出现过桌面花屏。 |
 | 🟡 | Tile 函数 | tile 函数仅支持隐式 imageblock。片元函数可使用显式 imageblock，每 16 字节占用一个空闲颜色附件；通用 tile shader 仍不可用。 |
 | ✅ | MLX | 支持 `simdgroup_matrix` 8×8 矩阵乘加、任意位宽整数归约与相邻半字双分量 `ISAM` 合并读取，吞吐量取决于模型及负载。 |

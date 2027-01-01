@@ -6,7 +6,7 @@
 <h1>DirectMetal</h1>
 <p><strong>Native Metal 3 / Metal 4 Userland Graphics &amp; Compute Driver for Qualcomm Adreno 830 on macOS arm64e</strong></p>
 <p>
-  <a href="VERSION"><img alt="v1.3.4" src="https://img.shields.io/badge/version-v1.3.4-1769aa"></a>
+  <a href="VERSION"><img alt="v1.3.5" src="https://img.shields.io/badge/version-v1.3.5-1769aa"></a>
   <img alt="macOS 27.3 arm64e" src="https://img.shields.io/badge/macOS-27.3%20arm64e-252a34">
   <img alt="Adreno 830 / SM8750" src="https://img.shields.io/badge/Adreno%20830-SM8750-a62137">
   <img alt="Metal 3 / Metal 4" src="https://img.shields.io/badge/Metal%203-Metal%204-5551a6">
@@ -30,7 +30,7 @@ DirectMetal takes Metal render and compute commands to the Adreno 830 without a 
 The same driver composites windows, renders browser content and runs MLX kernels. For a shader issue,
 start at the compiler service. For a bad frame, follow the command buffer through PM4 submission and scanout.
 
-**v1.3.4** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
+**v1.3.5** targets an existing UniXNU-piano installation with A830 user-client **ABI 6**.
 Device measurements and host checks for individual paths are listed in the table below.
 
 - The **Direct runtime** emits Gen8 PM4 packets. The kernel switches among four hardware rings at submission boundaries. GMEM rendering replays state for each tile.
@@ -46,7 +46,7 @@ Device measurements and host checks for individual paths are listed in the table
 UniXNU-piano `v1.3.1` and older do not check this: a driver of another version put in alone takes the desktop away at the next restart, so do not run the commands below there. From `v1.3.2` on the updater checks first and refuses a pack that is not trusted, with no file changed.
 
 On the target system, use a pack-aware `piano-update` (as of `v1.0.0`, its POSIX `sh` installer handles `.tar.gz` natively with stock macOS tools — no Python 3.11+ or `zstd` required).
-Download `directmetal-1.3.4-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.4) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
+Download `directmetal-1.3.5-arm64e.tar.gz`, `directmetal.manifest.json`, and `SHA256SUMS` from [DirectMetal Releases](https://github.com/lenzhang/DirectMetal/releases/tag/v1.3.5) into `./packs/` (legacy `.tar.zst` manifests remain supported when `zstd` is installed).
 The manifest is unsigned; verify the **manifest** digest against `SHA256SUMS`. Installation runs only if the dry run succeeds.
 
 ```sh
@@ -103,7 +103,7 @@ flowchart TB
 | ✅ | Mesh and object shaders | `supportsMeshShaders`, `supportsMeshRenderDynamicLibraries` and `supportsFunctionPointersFromMesh` ship enabled by default, covering direct, partial-threadgroup (`drawMeshThreads:` edge regions) and indirect draws, plus dynamic libraries and visible function tables across Object, Mesh and Fragment stages in Metal 3 and Metal 4 (mesh draws inside ICBs and mesh vertex amplification remain false). |
 | ✅ | Sparse heaps, sparse textures &amp; placement sparse | `supportsSparseHeaps`, `supportsSparseTextures` and `supportsPlacementSparse` ship enabled by default (64 KiB tiles, native hardware `sparse_color::resident()` residency answers, Metal 3 resource-state encoders and Metal 4 queue tile-mapping updates). |
 | 🟡 | Compute ray tracing | `supportsRaytracing` is enabled for compute BVH build, refit, copy, compaction, intersection function tables and ray queries; `supportsRaytracingFromRender` and `MTLHeap` acceleration-structure suballocation remain false. |
-| 🟡 | Apple1 · handwriting and Maps | Returns true (host only, pending tablet verification). PencilKit and others take Apple1 for framebuffer fetch; when it was false, earlier strokes vanished while writing. The explicit imageblock fragment shaders and `imageblockSampleLength` passes that VectorKit then selects are implemented (the record lives in hidden memoryless colour attachments). Tile functions with an imageblock of their own remain unavailable. |
+| 🟡 | Apple1 · handwriting and Maps | Returns true. Measured on a tablet: earlier strokes stayed in all of 360 frames while the next ones were written, and all 2,196 command buffers of Maps (satellite, hybrid, the whole globe) went through. PencilKit and others take Apple1 for framebuffer fetch; when it was false, earlier strokes vanished while writing. The explicit imageblock fragment shaders and `imageblockSampleLength` passes that VectorKit then selects are implemented (the record lives in hidden memoryless colour attachments). Tile functions with an imageblock of their own remain unavailable. |
 | 🟡 | Apple4 / Apple5 · backdrop blur | Both return false. Apple4 selected Core Animation’s compute blur, measured at **14.1 ms/frame** versus **4.1 ms/frame** for fragment blur, with desktop corruption observed on device. |
 | 🟡 | Tile functions | Tile functions are limited to the implicit imageblock. Fragment functions can use an explicit imageblock; each 16 bytes take one free colour attachment; general tile shaders remain unavailable. |
 | ✅ | MLX | Lowering for 8×8 `simdgroup_matrix` multiply-accumulate, arbitrary-width integer reductions and paired halfword two-component `ISAM` loads. Throughput depends on model and workload. |
