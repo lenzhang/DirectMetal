@@ -6,9 +6,10 @@
 // the copies go back, and the pass goes on by loading what it stored. The kernel and the copies join the render queue's job.
 //
 // Implemented: the implicit imageblock, and an explicit layout aliased onto it, of single-sampled color attachments. Refused by
-// name: memoryless attachments, layered and multisampled passes, an imageblock or threadgroup memory that persists between the
-// draws and dispatches of a pass (imageblockSampleLength, threadgroupMemoryLength), and dispatches of a region. While these are
-// missing, supportsTileShaders and supportsImageBlocks answer NO.
+// name: memoryless attachments, layered and multisampled passes, a record of the tile function's own (an explicit layout not
+// aliased; fragment functions have theirs, attach_imageblock), threadgroup memory that persists between the draws and
+// dispatches of a pass (threadgroupMemoryLength), and dispatches of a region. While these are missing, supportsTileShaders
+// and supportsImageBlocks answer NO.
 
 @implementation NAMDirectTilePipeline
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return kernel.maxTotalThreadsPerThreadgroup; }
@@ -16,11 +17,9 @@
 - (BOOL)supportIndirectCommandBuffers { return NO; }
 - (NSUInteger)imageblockSampleLength
 {
-    NSUInteger bytes = 0;
-    for (const auto color : colors)
-        if (const auto format = directFormat(color))
-            bytes += tex::format_info(format->texture).bytes;
-    return bytes;
+    std::array<uint16_t, 8> formats;
+    std::ranges::transform(colors, formats.begin(), [](MTLPixelFormat color) { return uint16_t(color); });
+    return directImageblockSampleLength(formats);
 }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size
 {

@@ -1882,22 +1882,18 @@ static Class directBaseClass(id self)
 - (BOOL)supportsNativeHardwareFP16 { return YES; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-    // Metal's table of pixel formats asks for the two families below that are NO (DirectFormatTable.inc).
-    if (directFormatTableFamily(family) && directFormatTableAsks(__builtin_return_address(0)))
-        return YES;
-    // Match the common and early Apple families exposed by the SM8750 driver,
-    // except Apple1: W-310 measured VectorKit satellite, hybrid and 3D satellite
-    // selecting imageblockSampleLength passes when it answers YES, failing every
-    // command buffer. Direct has only the implicit imageblock (DirectTile.inc). Re-enable only
-    // after a VectorKit shader capture proves that every pass avoids unsupported
-    // explicit imageblock/tile features, or those features are implemented, and a
-    // tablet pixel check passes with zero failed command buffers. A descriptor
-    // pass-through alone is not proof. Apple4 selects CA's compute blur, 3.4 times
-    // as slow as its fragment blur on this GPU (14.1 against 4.1 ms per frame);
+    // Metal's table of pixel formats is told what formats the driver has (DirectFormatTable.inc).
+    if (const auto answer = directFormatTableAnswer(family, __builtin_return_address(0)))
+        return *answer;
+    // The common and early Apple families exposed by the SM8750 driver. Frameworks read Apple1 as "a fragment function
+    // reads the attachments it draws to": PencilKit picks its blending by it and draws earlier strokes away when it hears
+    // NO (UniXNU issue #44), and Maps its satellite passes, whose fragment functions keep a record in tile memory
+    // (attach_imageblock). Apple4 is NO: it selects CA's compute blur, 3.4 times as slow as its fragment blur on this
+    // GPU (14.1 against 4.1 ms per frame), and stands for tile functions, of which a part is missing (DirectTile.inc);
     // retain Mac1/2 for Chromium and WebKit's ANGLE ES 3.0 paths.
     return family == MTLGPUFamilyCommon1 || family == MTLGPUFamilyCommon2 ||
-           family == MTLGPUFamilyCommon3 || family == MTLGPUFamilyApple2 ||
-           family == MTLGPUFamilyApple3 ||
+           family == MTLGPUFamilyCommon3 || family == MTLGPUFamilyApple1 ||
+           family == MTLGPUFamilyApple2 || family == MTLGPUFamilyApple3 ||
            family == MTLGPUFamilyMac1 || family == MTLGPUFamilyMac2 ||
            family == MTLGPUFamilyApple6 || family == MTLGPUFamilyApple7 ||
            family == MTLGPUFamilyMetal3 || family == MTLGPUFamilyMetal4;

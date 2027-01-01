@@ -2264,8 +2264,7 @@ static void testANGLEWebGL2()
     // Mac1.
     require([device supportsFamily:MTLGPUFamilyMac2], "WebKit platformSupportsMetal rejects the Direct device (Mac2=NO)");
     require([device supportsFamily:MTLGPUFamilyMac1], "Chromium/Electron ANGLE ES 3.0 gate rejects the Direct device (Mac1=NO)");
-    require(![device supportsFamily:MTLGPUFamilyApple1] && ![device supportsFamily:MTLGPUFamilyApple4],
-            "Apple1 selects VectorKit's unimplemented imageblock path; Apple4 selects the broken backdrop path");
+    require(![device supportsFamily:MTLGPUFamilyApple4], "Apple4 selects Core Animation's slower blur");
     std::cout << "PASS ANGLE WebGL2: generated MSL compiled and linked; WebKit's gate passes on Mac2 and Chromium/Electron's ES 3.0 gate on Mac1\n";
 }
 
@@ -2295,14 +2294,14 @@ static void testVariantFailureLabels()
     std::cout << "PASS variant failure labels: arrayed is not ray tracing\n";
 }
 
-// Probe known families and gaps in the SDK enum, including the Apple1 imageblock and Apple4 blur boundaries.
+// Probe known families and gaps in the SDK enum, including the Apple4 blur boundary.
 static void testProvenFamilyAnswers()
 {
     id<MTLDevice> device = native_bridge_metal_open_direct(0x1000, 42);
     require(device != nil, "family answers: device");
     const MTLGPUFamily proven[] = {MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3,
                                    MTLGPUFamilyMac1, MTLGPUFamilyMac2,
-                                   MTLGPUFamilyApple2, MTLGPUFamilyApple3,
+                                   MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3,
                                    MTLGPUFamilyApple6, MTLGPUFamilyApple7, MTLGPUFamilyMetal3, MTLGPUFamilyMetal4};
     constexpr NSInteger kFirst = -1, kLast = 6000;   // 1001..1011 Apple, 2001..2002 Mac, 3001..3003 Common,
                                                       // 4001..4002 MacCatalyst, 5001..5002 Metal3/Metal4

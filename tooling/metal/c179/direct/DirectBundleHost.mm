@@ -2309,8 +2309,7 @@ void deviceAnswersCase(id<MTLDevice> device)
     // MTLBinaryLibrary has no Direct factory. Advertising it sends clients down
     // a path whose newBinaryLibraryWithDescriptor:error: can only return nil.
     require(!flag("supportsBinaryLibraries"), "supportsBinaryLibraries requires a Direct binary-library factory");
-    require(![device supportsFamily:MTLGPUFamilyApple1],
-            "Apple1 requires the unimplemented VectorKit imageblock render path");
+    require([device supportsFamily:MTLGPUFamilyApple1], "Apple1: fragment functions read what they draw to (PencilKit, Maps)");
     require([device supportsFeatureSet:MTLFeatureSet_macOS_GPUFamily1_v1] &&
             [device supportsFeatureSet:MTLFeatureSet_macOS_ReadWriteTextureTier2], "supportsFeatureSet:");
     require(((BOOL (*)(id, SEL, MTLPrimitiveType))objc_msgSend)(

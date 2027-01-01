@@ -4,8 +4,8 @@
 // dm-260: what Metal tells frameworks about our pixel formats (DirectFormatTable.inc). Chess ended at its start with
 // "Destination ... texture format 81 must be writable", an assertion of MetalPerformanceShaders.
 //   1. every format of the catalogue has the uses Apple's GPU has in Metal's table, and no format is called writable
-//      that our shaders do not write; video formats stay unknown, as they were
-//   2. Apple1 and Apple4 stay NO for everybody else
+//      that our shaders do not write; video formats and those we do not have stay unknown
+//   2. Apple4 stays NO for everybody else
 //   3. MetalPerformanceShaders blurs a texture of each such format into another one of it, and the texture unit is told to
 //      encode sRGB for exactly the sRGB ones
 // The mock runs no shaders: probes/formatwrites compares the texels with the CPU's on a GPU.
@@ -64,10 +64,27 @@ static void dm260(id<MTLDevice> device, char** argv)
             blurs.push_back(&row);
     }
     require(writes >= 40, "dm260 too few writable formats");
+    // Our device as a GPU that is none of Apple's.
+    const Class kind = objc_allocateClassPair(NSObject.class, "DM260WithoutApple1", 0);
+    const auto method = [&](SEL selector, const char* types, id block) {
+        class_addMethod(kind, selector, imp_implementationWithBlock(block), types);
+    };
+    method(@selector(supportsFamily:), "B@:q", ^BOOL(id, MTLGPUFamily family) {
+        return family != MTLGPUFamilyApple1 && [device supportsFamily:family];
+    });
+    method(@selector(respondsToSelector:), "B@::", ^BOOL(id, SEL selector) { return [device respondsToSelector:selector]; });
+    method(@selector(forwardingTargetForSelector:), "@@::", ^id(id, SEL) { return device; });
+    const id without = [kind new];
+    std::string gained;
+    for (uint32_t format = 1; format < 700; ++format)
+        if (!tex::metalKey(format) && MTLPixelFormatGetInfoForDevice(device, MTLPixelFormat(format)).flags !=
+                                          MTLPixelFormatGetInfoForDevice(without, MTLPixelFormat(format)).flags)
+            gained += " " + std::to_string(format);
+    // 44 is BGRA4Unorm, of no header: Metal asks for it where it asks for the packed formats of ours.
+    require(gained == " 44", ("dm260 Apple1 gives uses to formats that are none of ours:" + gained).c_str());
 
-    require(![device supportsFamily:MTLGPUFamilyApple1] && ![device supportsFamily:MTLGPUFamilyApple4] &&
-            ![device supportsFeatureSet:MTLFeatureSet(0)] && [apple supportsFamily:MTLGPUFamilyApple1],
-            "dm260 Apple1 and Apple4 stay NO outside Metal's format table");
+    require(![device supportsFamily:MTLGPUFamilyApple4] && ![device supportsFeatureSet:MTLFeatureSet(11)] &&
+            [apple supportsFamily:MTLGPUFamilyApple4], "dm260 Apple4 stays NO outside Metal's format table");
 
     auto queue = [device newCommandQueue];
     const auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");

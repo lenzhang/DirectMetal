@@ -283,11 +283,10 @@ void visibilityCases(id<MTLDevice> device, id<MTLLibrary> graphics)
                 "dm92(c) OOB visibility offset must fail CB");
     }
 
-    // (d) Apple1 must not select a render path that Direct can only refuse.
-    // Every refused pass must also make its committed command buffer observably
+    // (d) Maps reads Apple1 as "fragment functions keep a record in tile memory" and states its bytes with the pass.
+    // dm-264 draws one. Every refused pass must also make its committed command buffer observably
     // fail: a recovery counter or frame rate alone can make black frames look healthy.
-    require(![device supportsFamily:MTLGPUFamilyApple1],
-            "dm92(d) Apple1 selects VectorKit's unsupported imageblock render path");
+    require([device supportsFamily:MTLGPUFamilyApple1], "dm92(d) Apple1");
     auto checkRefusal = [&](MTLRenderPassDescriptor* pass, const char* expectedToken) {
         auto cb = [queue commandBuffer];
         require([cb renderCommandEncoderWithDescriptor:pass] == nil,
@@ -304,11 +303,6 @@ void visibilityCases(id<MTLDevice> device, id<MTLLibrary> graphics)
         auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.threadgroupMemoryLength = 64;
         checkRefusal(pass, "threadgroupMemoryLength");
-    }
-    {
-        auto pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.imageblockSampleLength = 32;
-        checkRefusal(pass, "imageblockSampleLength");
     }
     checkRefusal(nil, "null descriptor");
 

@@ -59,15 +59,44 @@ struct DirectAmplification {
     MTLSize objectThreads, meshThreads; // the descriptor's required threadgroups
 }
 @end
+
+// The bytes of a pixel's tile memory as Apple's GPU answers them (measured on an M5 Pro): each color at the alignment of its
+// component, a format of narrower components as halves, and behind them, from a multiple of 8, the fragment function's
+// own record. The sample count is not in it.
+static NSUInteger directImageblockSampleLength(std::span<const uint16_t> colors, uint32_t record = 0, uint32_t alignment = 1)
+{
+    const auto align = [](NSUInteger n, NSUInteger to) { return (n + to - 1) / to * to; };
+    NSUInteger bytes = 0;
+    for (const auto color : colors) {
+        const auto format = directFormat(MTLPixelFormat(color));
+        if (!format)
+            continue;
+        const auto& info = tex::format_info(format->texture);
+        NSUInteger size = info.bytes, component = std::max(info.bytes / std::max(info.channels, 1u), 1u);
+        if ((size == 2 && info.channels > 2) || (size == 4 && info.numeric == tex::Numeric::XR) ||
+            info.metal == MTLPixelFormatRGB10A2Uint)
+            size = 2 * info.channels, component = 2;
+        else if (info.metal >= MTLPixelFormatRGB10A2Unorm && info.metal <= MTLPixelFormatBGR10A2Unorm)
+            component = 4;
+        bytes = align(bytes, component) + size;
+    }
+    return record ? align(align(bytes, 8), alignment) + record : bytes;
+}
+
 @implementation NAMDirectRenderPipeline
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
 - (BOOL)supportIndirectCommandBuffers { return indirectCommands; }
 - (NSUInteger)allocatedSize { return 0; }
-- (NSUInteger)imageblockSampleLength { return 0; }
-- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)imageblockDimensions
+- (NSUInteger)imageblockSampleLength
 {
-    (void)imageblockDimensions;
-    return 0;
+    uint32_t bytes = 0, alignment = 1;
+    if (pipeline)
+        piano_render_pipeline_imageblock(pipeline.get(), &bytes, &alignment);
+    return directImageblockSampleLength(recordColors, bytes, alignment);
+}
+- (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size
+{
+    return self.imageblockSampleLength * size.width * size.height * std::max<NSUInteger>(recordSamples, 1);
 }
 - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
 - (NSUInteger)maxTotalThreadgroupsPerMeshGrid { return 0; }
@@ -568,8 +597,8 @@ static void makeRenderPass(__unsafe_unretained NAMDirectCommandBuffer* commands,
         throw std::invalid_argument("unsupported Direct render pass feature: null descriptor");
     __unsafe_unretained NAMDirectRateMap* rateMap = (__bridge NAMDirectRateMap*)directPeek(descriptor, @selector(rasterizationRateMap));
     verifyObject(rateMap, [NAMDirectRateMap class], device);
-    if (descriptor.imageblockSampleLength)
-        throw std::invalid_argument("unsupported Direct render pass feature: imageblockSampleLength");
+    // imageblockSampleLength needs nothing: the engine gives the pass what its draws' fragment functions use
+    // (attach_imageblock).
     if (descriptor.threadgroupMemoryLength)
         throw std::invalid_argument("unsupported Direct render pass feature: threadgroupMemoryLength");
 

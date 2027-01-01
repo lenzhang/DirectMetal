@@ -25,13 +25,12 @@ static void dm180(id<MTLDevice> device, char**)
     all(10002, device.readWriteTextureSupport == MTLReadWriteTextureTier2, "dm180 ReadWriteTextureTier2 is the tier");
     for (NSUInteger set : {17u, 10006u, 30000u, 30001u, 30002u, 30003u, 30004u, 30005u})
         all(set, false, "dm180 tvOS and unknown sets answer NO");
-    // Apple1 NO (imageblockSampleLength is refused), Apple2 and Apple3 YES,
-    // Apple4 and Apple5 NO; Mac1 and Mac2 YES. Every legacy query agrees above.
-    require(![device supportsFamily:MTLGPUFamilyApple1] && !answer("supportsFeatureSet:", 0) &&
-            !answer("supportsFeatureSet:", 12) && [device supportsFamily:MTLGPUFamilyApple2] &&
+    // Apple1, Apple2 and Apple3 YES, Apple4 and Apple5 NO; Mac1 and Mac2 YES. Every legacy query agrees above.
+    require([device supportsFamily:MTLGPUFamilyApple1] && answer("supportsFeatureSet:", 0) &&
+            answer("supportsFeatureSet:", 12) && [device supportsFamily:MTLGPUFamilyApple2] &&
             answer("supportsFeatureSet:", 1) && answer("supportsFeatureSet:", 13) &&
             answer("supportsFeatureSet:", 14) && !answer("supportsFeatureSet:", 16) &&
             answer("supportsFeatureSet:", 10000) && answer("supportsFeatureSet:", 10005),
-            "dm180 known answers: iOS GPUFamily1 NO, 2 and 3 and macOS sets YES, 5 NO");
+            "dm180 known answers: iOS GPUFamily1, 2 and 3 and macOS sets YES, 5 NO");
     std::printf("dm180 legacy feature sets agree with supportsFamily:\n");
 }
