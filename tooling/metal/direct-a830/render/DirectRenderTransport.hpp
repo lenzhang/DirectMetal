@@ -694,7 +694,8 @@ struct Device {
     void prepare_lrz(Chunk& chunk);
     std::atomic<uint64_t> lrz_generation{1};
     uint64_t surface_generation(const Allocation& allocation);
-    // Mesa tu6_lazy_init_vsc: an overflowed visibility stream doubles its pitch for every
+    // A pass gets streams that hold what its draws can write (tiler::VscDemand). What follows is for draws whose counts
+    // only the GPU knows. Mesa tu6_lazy_init_vsc: an overflowed visibility stream doubles its pitch for every
     // later binning pass. The tile IB already fell back to full visibility. Bounded at
     // max_vsc_growth times the initial stream so one huge scene cannot pin unbounded memory.
     static constexpr uint32_t max_vsc_growth = 16;

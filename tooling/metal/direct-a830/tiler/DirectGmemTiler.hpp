@@ -146,6 +146,29 @@ inline constexpr uint32_t vsc_overflow_bytes = vsc_overflow_status_bytes + num_v
 // by all-visible masks for rendering the current pass without bin data.
 std::optional<VscLayout> vsc_layout(uint32_t draw_pitch = initial_draw_pitch,
                                     uint32_t prim_pitch = initial_prim_pitch);
+
+// What the draws of a pass can write into the streams of one pipe, so that the streams hold it before the GPU runs:
+// a pass whose stream overflows draws the whole scene again in every tile, and Maps' globe (680,000 triangles, 154
+// tiles) took a second for it (W-568). The packets are those Mesa's fd6_vsc.cc counts. Its estimate lets every other
+// primitive start one and this one lets every primitive do so, which none can exceed.
+class VscDemand {
+public:
+    explicit VscDemand(uint32_t bins_per_pipe) : bins_(bins_per_pipe) {}
+    void draw(uint64_t primitives, uint64_t instances);
+    uint64_t draw_bytes() const { return draw_bits_ / 8 + 1; }
+    uint64_t prim_bytes() const { return prim_bits_ / 8 + 1; }
+    bool fits() const;
+
+private:
+    uint64_t bins_;
+    uint64_t draw_bits_ = 256, prim_bits_ = 256; // the packet that ends a stream: 1 + bins + 18 bits
+};
+// Both streams of 32 pipes within 64 MiB, the largest buffer the render engine uses again.
+inline constexpr uint32_t max_draw_pitch = 0x70000 + vsc_pad;
+inline constexpr uint32_t max_prim_pitch = 0x180000 + vsc_pad;
+// The layout for a pass: no stream below `least`, and as much of the demand as the two limits allow.
+VscLayout vsc_layout(const VscDemand& demand, const VscLayout& least);
+
 std::optional<VscLayout> grow_vsc(const VscLayout& previous, uint32_t draw_overflow,
                                   uint32_t prim_overflow);
 
