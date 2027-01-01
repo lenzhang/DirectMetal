@@ -59,8 +59,9 @@ with tempfile.TemporaryDirectory(prefix="reflection-") as tmp:
 
     names = lambda flag, obj: set(sp.check_output(["xcrun", "nm", flag, obj], env=env, text=True).split())
     # What the frontend wants of the engine and neither the archive nor an object here has ends the test when called.
-    missing = {name for name in names("-uj", objects[0]) - names("-Uj", objects[1])
-               if not name.startswith(("_piano_nam_air_", "_piano_argument_", "_piano_air_"))}
+    # nm reads the archive's objects and ends with an error for the Rust metadata beside them.
+    archived = set(sp.run(["xcrun", "nm", "-Uj", archive], env=env, text=True, stdout=sp.PIPE, stderr=sp.DEVNULL).stdout.split())
+    missing = names("-uj", objects[0]) - names("-Uj", objects[1]) - archived
     traps = out / "traps.cpp"
     with traps.open("w") as file:
         print("#include <cstdio>\n#include <cstdlib>", file=file)
