@@ -300,9 +300,12 @@ static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     }
 }
 
+// Whether a shader may store to the coded texture. Usage 0 (Unknown) allows every use: the pictures of a CAMetalLayer
+// whose framebufferOnly is NO have it.
 static bool directShaderWritesCoded(NAMDirectTexture* texture)
 {
-    return texture.descriptor.usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly);
+    const MTLTextureUsage usage = texture.descriptor.usage;
+    return usage == MTLTextureUsageUnknown || (usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly));
 }
 
 // An A8 texture that shaders may write, in a buffer without the padding of its last row. Metal makes one over
