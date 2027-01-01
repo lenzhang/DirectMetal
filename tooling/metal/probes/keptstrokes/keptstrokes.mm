@@ -1,25 +1,96 @@
 /* SPDX-License-Identifier: MIT */
 // Do earlier pen strokes stay on the screen while the next one is written (GitHub #44, W-571)? No pen, no window.
+//   keptstrokes [--bundle DRIVER.bundle] [--fetch yes|no] [shaders] [0] [2] [3]      (without a part: all four)
 //   shaders    24 boxes, each baked into a compressed texture by a draw that samples the texture while writing it,
 //              and shown by a draw that samples it while it is bound; every pixel is compared with the CPU's. On an
 //              Apple GPU both draws use framebuffer fetch, as PencilKit does there
-//   PencilKit  three strokes in one live interaction of PencilKit's own renderer, driven as its live canvas does; each
-//              frame lands in a texture of this program. The first stroke must be in every frame of the other two
+//   0, 2, 3    three strokes in one live interaction of PencilKit's own renderer, driven as its live canvas does, in
+//              that blending mode. 0 is a plain PKCanvasView's; 2 is the drawing in a note: an add and a multiply layer
+//              over the page; 3 is the same for transparent layers. Each frame lands in textures of this program. The
+//              first stroke must be in every frame of the other two, and the page under the layers must stay white
+//   --bundle   this process takes its GPU driver from that bundle, which need not be installed; PencilKit does too.
+//              The program stops if another driver's code is loaded instead
+//   --fetch    what PencilKit, and nobody else, is told when it asks for framebuffer fetch (supportsFamily:Apple1)
 // The last line of each part starts with PASS or FAIL; the exit status is the number of parts that failed.
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
+#import <ptrauth.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
 
 constexpr NSUInteger width = 1600, height = 1200;
+
+// IOGPU opens a driver with +[NSBundle bundleWithPath:] and asks its principal class for the device.
+NSString* driver;
+id (*bundle_with_path)(id, SEL, NSString*);
+
+id bundle_or_driver(id self, SEL selector, NSString* path)
+{
+    const bool ours = [path.lastPathComponent isEqual:driver.lastPathComponent];
+    return bundle_with_path(self, selector, ours ? driver : path);
+}
+
+// Before the first Metal call. Every driver image of the process must then be the chosen bundle's.
+bool take_driver(const char* path)
+{
+    char real[PATH_MAX];
+    if (!realpath(path, real)) {
+        printf("FAIL driver: no bundle at %s\n", path);
+        return false;
+    }
+    driver = @(real);
+    Method method = class_getClassMethod(NSBundle.class, @selector(bundleWithPath:));
+    bundle_with_path = reinterpret_cast<decltype(bundle_with_path)>(method_getImplementation(method));
+    class_replaceMethod(object_getClass(NSBundle.class), @selector(bundleWithPath:), IMP(bundle_or_driver), method_getTypeEncoding(method));
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    const std::string name = driver.lastPathComponent.UTF8String, inside = std::string(real) + "/";
+    unsigned mine = 0, others = 0;
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const std::string image = _dyld_get_image_name(i);
+        if (image.find("/" + name + "/") == std::string::npos)
+            continue;
+        const bool right = image.compare(0, inside.size(), inside) == 0;
+        (right ? mine : others)++;
+        printf("driver image: %s\n", image.c_str());
+    }
+    if (device && mine && !others)
+        return true;
+    printf("FAIL driver: this process does not run on %s\n", real);
+    return false;
+}
+
+bool fetch_answer;
+BOOL (*supports_family)(id, SEL, NSInteger);
+
+BOOL answer_pencil_kit(id self, SEL selector, NSInteger family)
+{
+    Dl_info caller{};
+    if (family == MTLGPUFamilyApple1 &&
+        dladdr(ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address), &caller) && caller.dli_fname &&
+        strstr(caller.dli_fname, "/PencilKit.framework/"))
+        return fetch_answer;
+    return supports_family(self, selector, family);
+}
+
+void tell_pencil_kit(id<MTLDevice> device, bool answer)
+{
+    fetch_answer = answer;
+    Method method = class_getInstanceMethod(object_getClass(device), @selector(supportsFamily:));
+    supports_family = reinterpret_cast<decltype(supports_family)>(method_getImplementation(method));
+    class_replaceMethod(object_getClass(device), @selector(supportsFamily:), IMP(answer_pencil_kit), method_getTypeEncoding(method));
+}
 
 id<MTLTexture> make_texture(id<MTLDevice> device, MTLPixelFormat format)
 {
@@ -185,48 +256,96 @@ Result call(id to, const char* name, Arguments... arguments)
 
 } // namespace
 
-@interface KeptStrokesFrames : NSObject
-@property (nonatomic) id<MTLTexture> latest;
-@property (nonatomic) unsigned count;
+// A layer whose drawables are textures of this program: nothing waits for a display.
+@interface KeptStrokesLayer : CAMetalLayer
+@property (atomic) id<MTLTexture> shown;
+@property (atomic) unsigned count;
 @end
 
-@implementation KeptStrokesFrames {
+@interface KeptStrokesDrawable : NSObject <CAMetalDrawable>
+- (instancetype)initWithLayer:(KeptStrokesLayer*)layer texture:(id<MTLTexture>)texture;
+@end
+
+@implementation KeptStrokesDrawable {
+    NSMutableArray<MTLDrawablePresentedHandler>* _handlers;
+}
+@synthesize layer = _layer, texture = _texture, presentedTime = _presentedTime, drawableID = _drawableID;
+- (instancetype)initWithLayer:(KeptStrokesLayer*)layer texture:(id<MTLTexture>)texture
+{
+    if ((self = [super init])) {
+        _layer = layer;
+        _texture = texture;
+    }
+    return self;
+}
+- (void)present // after its command buffer was committed
+{
+    auto* layer = (KeptStrokesLayer*)_layer;
+    layer.shown = _texture;
+    ++layer.count;
+    NSArray<MTLDrawablePresentedHandler>* handlers;
+    @synchronized(self) {
+        _presentedTime = CACurrentMediaTime();
+        handlers = _handlers;
+        _handlers = nil;
+    }
+    for (MTLDrawablePresentedHandler handler in handlers)
+        handler(self);
+}
+- (void)presentAtTime:(CFTimeInterval)__unused time { [self present]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)__unused duration { [self present]; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)handler
+{
+    @synchronized(self) {
+        if (!_handlers)
+            _handlers = [NSMutableArray new];
+        [_handlers addObject:handler];
+    }
+}
+- (void)addPresentScheduledHandler:(MTLDrawablePresentedHandler)handler { [self addPresentedHandler:handler]; } // Metal's own
+@end
+
+@implementation KeptStrokesLayer {
     NSMutableArray<id<MTLTexture>>* _ring;
     unsigned _next;
 }
-- (id<MTLTexture>)nextTextureTargetForMetalRendererController:(id)controller
-{
-    if (!_ring) {
-        _ring = [NSMutableArray new];
-        const auto format = MTLPixelFormat(call<NSUInteger>(controller, "activePixelFormat"));
-        for (int i = 0; i < 3; ++i)
-            [_ring addObject:make_texture(call<id>(controller, "device"), format)];
-    }
-    return _ring[_next++ % 3];
-}
-- (void)metalRendererController:(id)__unused controller didCommitRenderingIntoTexture:(id<MTLTexture>)texture
+- (id<CAMetalDrawable>)nextDrawable
 {
     @synchronized(self) {
-        self.latest = texture;
-        ++self.count;
+        if (!_ring) {
+            _ring = [NSMutableArray new];
+            for (int i = 0; i < 4; ++i)
+                [_ring addObject:make_texture(self.device, self.pixelFormat)];
+        }
+        return [[KeptStrokesDrawable alloc] initWithLayer:self texture:_ring[_next++ % 4]];
     }
 }
 @end
 
 namespace {
 
-// How many pixels of a box are not the color of its corner, which no stroke reaches.
-unsigned inked(id<MTLCommandQueue> queue, id<MTLTexture> texture, MTLRegion box)
+struct Box {
+    unsigned ink = 0;              // pixels that are not the color of the corner, which no stroke reaches
+    std::array<double, 4> empty{}; // that color: red, green, blue, alpha
+};
+
+Box look(id<MTLCommandQueue> queue, id<MTLTexture> texture, MTLRegion region)
 {
-    const size_t texel = texture.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : 4;
-    const auto texels = read_box(queue, texture, box, texel);
-    unsigned count = 0;
+    Box box;
+    const bool half = texture.pixelFormat == MTLPixelFormatRGBA16Float;
+    const size_t texel = half ? 8 : 4;
+    const auto texels = read_box(queue, texture, region, texel);
     for (size_t i = 0; i < texels.size(); i += texel)
-        count += std::memcmp(&texels[i], texels.data(), texel) != 0;
-    return count;
+        box.ink += std::memcmp(&texels[i], texels.data(), texel) != 0;
+    for (int i = 0; i < 4; ++i) {
+        _Float16 value;
+        std::memcpy(&value, &texels[half ? i * 2 : 0], sizeof value);
+        box.empty[i] = half ? double(value) : texels[i == 3 ? 3 : 2 - i] / 255.0;
+    }
+    return box;
 }
 
-bool pencil_kit()
+bool pencil_kit(int mode)
 {
     void* kit = dlopen("/System/Library/Frameworks/PencilKit.framework/PencilKit", RTLD_NOW);
     const auto* zero = kit ? static_cast<const PenPoint*>(dlsym(kit, "PKInputPointZero")) : nullptr;
@@ -236,11 +355,22 @@ bool pencil_kit()
     id config = call<id, bool>([NSClassFromString(@"PKMetalConfig") alloc], "initWithPrivateResourceHandler:", false);
     id controller = call<id, CGSize, CGSize, bool, NSInteger, bool, id>([NSClassFromString(@"PKController") alloc],
         "initWithPixelSize:actualSize:singleComponent:sixChannelBlendingMode:wantsExtendedDynamicRangeContent:metalConfig:",
-        size, size, false, 0, false, config);
+        size, size, false, mode, false, config);
     id renderer = call<id>(controller, "rendererController"), input = call<id>(controller, "inputController");
-    auto* frames = [KeptStrokesFrames new];
-    call<void, id>(renderer, "setDelegate:", frames);
-    call<void, CGColorRef>(renderer, "setBackgroundColor:", NSColor.whiteColor.CGColor);
+    const auto format = MTLPixelFormat(call<NSUInteger>(renderer, mode ? "sixChannelMetalLayerPixelFormat" : "activePixelFormat"));
+    if (format != MTLPixelFormatBGRA8Unorm && format != MTLPixelFormatBGRA8Unorm_sRGB && format != MTLPixelFormatRGBA16Float)
+        throw Missing{"layer of a format this program reads"};
+    auto* add = [KeptStrokesLayer layer];
+    auto* multiply = mode ? [KeptStrokesLayer layer] : nil;
+    for (KeptStrokesLayer* layer : {add, multiply}) {
+        layer.device = call<id>(config, "device");
+        layer.pixelFormat = format;
+        layer.drawableSize = size;
+    }
+    call<void, id>(renderer, "setPresentationLayer:", add);
+    if (mode)
+        call<void, id>(renderer, "setMultiplyPresentationLayer:", multiply);
+    call<void, CGColorRef>(renderer, "setBackgroundColor:", (mode ? NSColor.clearColor : NSColor.whiteColor).CGColor);
     call<void>(renderer, "clearLiveBackBuffers");
     id drawing = [NSClassFromString(@"PKDrawing") new];
     call<void, id>(controller, "setLiveInteractionDrawing:", drawing);
@@ -256,7 +386,19 @@ bool pencil_kit()
                                                       CGAffineTransformIdentity, 1.0, now);
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:wait]];
     };
+    // The first stroke's pixels in the newest frame, and how bright a white page under the layers is where nothing is written.
+    const auto ink_now = [&](double& page) {
+        if (!add.shown || (mode && !multiply.shown))
+            return 0u;
+        const Box a = look(queue, add.shown, first), m = mode ? look(queue, multiply.shown, first) : Box{};
+        for (int i = 0; i < 3; ++i) {
+            const double color = mode == 0 ? a.empty[i] : mode == 2 ? m.empty[i] + a.empty[i] : 1 - m.empty[3] + m.empty[i] + a.empty[i];
+            page = std::min(page, color);
+        }
+        return std::max(a.ink, m.ink);
+    };
     unsigned whole = 0, least = ~0u, seen = 0, gone = 0;
+    double page = 1;
     for (unsigned stroke = 0; stroke < 3; ++stroke) {
         call<void, id, NSInteger>(input, "setupForInk:maximumSupportedContentVersion:", ink, 4);
         id line = call<id>(drawing, "newStroke");
@@ -279,11 +421,17 @@ bool pencil_kit()
             call<void, PenPoint>(input, "addPoint:", point);
             if (i)
                 call<void, PenPoint>(renderer, "addInputPoint:", point);
-            const unsigned before = frames.count;
+            const unsigned before = add.count;
             render(1. / 120);
-            if (!stroke || frames.count == before)
+            for (int wait = 0; wait < 25 && add.count == before; ++wait)
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+            if (add.count == before)
                 continue;
-            const unsigned pixels = inked(queue, frames.latest, first);
+            const unsigned pixels = ink_now(page);
+            if (!stroke) {
+                whole = std::max(whole, pixels);
+                continue;
+            }
             least = std::min(least, pixels);
             gone += pixels < whole * 9 / 10;
             ++seen;
@@ -296,29 +444,56 @@ bool pencil_kit()
             render(.01);
         if (!finished)
             throw Missing{"the end of a stroke"};
-        if (!stroke)
-            whole = frames.latest ? inked(queue, frames.latest, first) : 0;
     }
-    const bool valid = whole > 1000 && seen > 60;
-    printf("%s PencilKit: the first stroke has %u pixels; in the frames of the next two at least %u; gone in %u of %u frames\n",
-           !valid || gone ? "FAIL" : "PASS", whole, least, gone, seen);
-    return valid && !gone;
+    const bool valid = whole > 1000 && seen > 60, good = valid && !gone && page > .95;
+    printf("%s PencilKit mode %d: the first stroke has %u pixels; in the frames of the next two at least %u; gone in %u of %u "
+           "frames; a white page is %.0f%% bright\n", good ? "PASS" : "FAIL", mode, whole, least, gone, seen, page * 100);
+    return good;
 }
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
+        const char *bundle = nullptr, *fetch = nullptr;
+        std::vector<std::string> parts;
+        for (int i = 1; i < argc; ++i) {
+            const std::string word = argv[i];
+            const bool option = word == "--bundle" || word == "--fetch";
+            if (option && i + 1 < argc)
+                (word == "--bundle" ? bundle : fetch) = argv[++i];
+            else if (word == "shaders" || word == "0" || word == "2" || word == "3")
+                parts.push_back(word);
+            else
+                parts.assign(1, "?");
+        }
+        if ((fetch && strcmp(fetch, "yes") && strcmp(fetch, "no")) || (!parts.empty() && parts[0] == "?")) {
+            fprintf(stderr, "usage: keptstrokes [--bundle DRIVER.bundle] [--fetch yes|no] [shaders] [0] [2] [3]\n");
+            return 64;
+        }
+        if (bundle && !take_driver(bundle))
+            return 65;
         auto device = MTLCreateSystemDefaultDevice();
-        printf("GPU: %s\n", device.name.UTF8String);
-        int failed = !shaders(device);
-        try {
-            failed += !pencil_kit();
-        } catch (const Missing& missing) {
-            printf("FAIL PencilKit: this macOS has no %s\n", missing.name);
-            ++failed;
+        if (!device) {
+            printf("FAIL driver: no Metal device\n");
+            return 65;
+        }
+        printf("GPU: %s; framebuffer fetch: %s%s\n", device.name.UTF8String, [device supportsFamily:MTLGPUFamilyApple1] ? "yes" : "no",
+               !fetch ? "" : *fetch == 'y' ? ", PencilKit is told yes" : ", PencilKit is told no");
+        if (fetch)
+            tell_pencil_kit(device, *fetch == 'y');
+        if (parts.empty())
+            parts = {"shaders", "0", "2", "3"};
+        int failed = 0;
+        for (const auto& part : parts) {
+            try {
+                failed += !(part == "shaders" ? shaders(device) : pencil_kit(part[0] - '0'));
+            } catch (const Missing& missing) {
+                printf("FAIL PencilKit: not found in this macOS: %s\n", missing.name);
+                ++failed;
+            }
         }
         return failed;
     }
