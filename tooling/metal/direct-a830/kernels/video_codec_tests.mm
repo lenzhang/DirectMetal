@@ -158,6 +158,7 @@ void draw(id<MTLLibrary> library, NSString* vertex, NSString* fragment, id<MTLTe
     [encoder setFragmentTexture:a atIndex:0];
     [encoder setFragmentTexture:b ?: a atIndex:1];
     [encoder setFragmentBytes:bytes length:length atIndex:0];
+    [encoder setVertexBytes:bytes length:length atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
     finish(commands);
@@ -227,6 +228,20 @@ void run(const Case& test)
     if (getenv("TEXELS"))
         for (size_t i = 0; i < 16; ++i) printf("  %zu.%zu apple %.4f ours %.4f\n", i / 4, i % 4, want[i], got[i]);
     require(worst < bound, "decode of " + name + " differs from Apple's device");
+    if (tex::video_planar(*codec)) {
+        const auto planar = tex::video_planar_uniforms(uniforms);
+        const auto sampled = image2d(tex::Format::rgba32_float, W, H);
+        draw(codecs, @"video_planar_vs", codec->flags & PIANO_VIDEO_SRGB ? @"video_planar_srgb_fs" : @"video_planar_fs", sampled,
+             image.planes[0], image.planes[1], &planar, sizeof planar);
+        const auto quick = texels(sampled);
+        float apple = 0, slow = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            apple = std::max(apple, std::abs(want[i] - quick[i]));
+            slow = std::max(slow, std::abs(got[i] - quick[i]));
+        }
+        printf("planar %-14s worst %.5f, from the long shader %.5f\n", name.c_str(), apple, slow);
+        require(apple < bound, "planar decode of " + name + " differs from Apple's device");
+    }
 
     // A pass that loads and stores leaves every byte as it was.
     if (!test.encode) return;

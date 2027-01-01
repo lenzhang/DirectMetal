@@ -1234,6 +1234,7 @@ struct DirectSurfaceUses {
     }
 };
 
+static void directNoteSurfaceWrite(uint32_t surface);
 static DirectRange directStorage(const BufferHandle& backing, IOSurfaceRef surface = nullptr)
 {
     if (!backing)
@@ -1295,6 +1296,7 @@ struct DirectDeviceState {
     // IOSurfaces with a live import, by IOSurface ID: a committed command buffer marks the ones it references in use.
     std::mutex surfaceRefMutex;
     std::map<uint32_t, std::vector<IOSurfaceRef>> surfaceRefs;
+    std::set<uint32_t> surfacesWritten; // those of them that this process has written through Metal
     // Committed command buffers that write IOSurfaces and whose jobs are not all in the ring, in the order of their commits.
     std::mutex unsubmittedMutex;
     uint64_t unsubmittedSerial = 0;
@@ -1519,6 +1521,11 @@ static DirectRange directBufferRange(__unsafe_unretained NAMDirectBuffer* buffer
 @public
     NAMDirectTexture* image;
     NAMDirectTexture* sampled; // image through the texture's swizzle
+    // The picture of the IOSurface that `image` holds (directHoldsPicture), under the texture's lock.
+    std::shared_ptr<const std::atomic<bool>> decoded; // the command buffer that decodes it: committed, and not failed
+    const void* queue;
+    uint32_t seed;
+    bool drawn; // a pass had it as an attachment
 }
 @end
 
@@ -2797,6 +2804,8 @@ extern "C" const CFStringRef kMetalTexturePixelFormat, kMetalTextureType, kMetal
     };
     if (pvrtc && upload)
         reorder(true);
+    if (upload)
+        directNoteSurfaceWrite([self directRange].surface);
     if (!upload) {
         // A committed writer may still be in the frontend FIFO, so a kernel
         // fence wait alone cannot make its result visible to getBytes.

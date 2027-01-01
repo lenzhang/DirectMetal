@@ -6,7 +6,8 @@
 
 namespace piano::a830 {
 
-// The metallib of video_codec.metal: video_codec_vs, video_decode_fs, video_encode_fs, pvrtc_decode_fs,
+// The metallib of video_codec.metal: video_codec_vs, video_decode_fs, video_planar_vs, video_planar_fs,
+// video_planar_srgb_fs, video_encode_fs, pvrtc_decode_fs,
 // depth_resolve_fs, depth_samples_fs.
 std::span<const std::byte> video_codec_library();
 

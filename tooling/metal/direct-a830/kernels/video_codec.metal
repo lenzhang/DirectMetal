@@ -6,9 +6,14 @@ using namespace metal;
 // Converts between the memory of a video or extended-range format and its companion image, a texture
 // every draw can sample and render to. The planes are read and written through ordinary UNORM formats.
 
-vertex float4 video_codec_vs(uint id [[vertex_id]])
+static float4 whole_target(uint id)
 {
     return float4(id == 1 ? 3.0f : -1.0f, id == 2 ? 3.0f : -1.0f, 0, 1);
+}
+
+vertex float4 video_codec_vs(uint id [[vertex_id]])
+{
+    return whole_target(id);
 }
 
 static float3 transform(constant float* rows, float3 v)
@@ -142,6 +147,41 @@ fragment float4 video_decode_fs(float4 position [[position]], constant piano_vid
     if (codec.flags & PIANO_VIDEO_SRGB)
         rgb = srgb_to_linear(rgb);
     return float4(rgb, 1);
+}
+
+// video_decode_fs for the pictures a decoder makes, which are only sampled: luma or green in one plane, a pair in the other, whatever
+// the subsampling, the range and the depth. The texture unit interpolates the chroma: its weights are quarters, which it has exactly.
+// The conversion comes flat from the three vertices. A read of it in the fragment function costs every pixel several instructions a number.
+struct PlanarVertex {
+    float4 position [[position]];
+    float4 x [[flat]], y [[flat]], z [[flat]], place [[flat]];
+};
+
+vertex PlanarVertex video_planar_vs(uint id [[vertex_id]], constant piano_video_planar& planar [[buffer(0)]])
+{
+    constant float* rows = planar.rows;
+    return {whole_target(id), float4(rows[0], rows[1], rows[2], rows[3]), float4(rows[4], rows[5], rows[6], rows[7]),
+            float4(rows[8], rows[9], rows[10], rows[11]),
+            float4(planar.scale_x, planar.scale_y, planar.offset_x, planar.offset_y)};
+}
+
+static float3 planar_decoded(PlanarVertex in, texture2d<float> luma, texture2d<float> chroma)
+{
+    constexpr sampler nearest(coord::pixel, address::clamp_to_edge, filter::nearest);
+    constexpr sampler between(coord::pixel, address::clamp_to_edge, filter::linear);
+    const float4 v(luma.sample(nearest, in.position.xy).x, chroma.sample(between, in.position.xy * in.place.xy + in.place.zw).xy, 1);
+    return saturate(float3(dot(in.x, v), dot(in.y, v), dot(in.z, v)));
+}
+
+fragment float4 video_planar_fs(PlanarVertex in [[stage_in]], texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]])
+{
+    return float4(planar_decoded(in, luma, chroma), 1);
+}
+
+fragment float4 video_planar_srgb_fs(PlanarVertex in [[stage_in]], texture2d<float> luma [[texture(0)]],
+                                     texture2d<float> chroma [[texture(1)]])
+{
+    return float4(srgb_to_linear(planar_decoded(in, luma, chroma)), 1);
 }
 
 static float3 encoded(texture2d<float, access::read> image, constant piano_video_codec& codec, uint2 p)

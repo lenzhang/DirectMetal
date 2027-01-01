@@ -9,6 +9,7 @@
 // Sampling an XR texture in a draw needs no companion. A YCbCr one always takes it, 8-bit 4:2:0 too: Apple's texture unit
 // converts every texel to RGB, chroma interpolated at its centre, and then filters; the two-plane fetch of the A830 filters
 // luma and chroma first, and its texel fetch does not interpolate chroma at all.
+// The decode of an IOSurface is kept until something writes the surface (directHoldsPicture).
 // A shader-writable A8 plane in a buffer that ends at its last texel has one too (directTightPlane); copies of its
 // rows, in the same places, keep the two equal.
 
@@ -168,7 +169,7 @@ static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSSt
     }
     auto* desc = [MTLRenderPipelineDescriptor new];
     desc.label = @"video-codec";
-    desc.vertexFunction = [library newFunctionWithName:@"video_codec_vs"];
+    desc.vertexFunction = [library newFunctionWithName:[fragment hasPrefix:@"video_planar_"] ? @"video_planar_vs" : @"video_codec_vs"];
     desc.fragmentFunction = [library newFunctionWithName:fragment];
     desc.rasterSampleCount = samples;
     if (depth)
@@ -183,7 +184,7 @@ static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSSt
 }
 
 static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment, NAMDirectTexture* target, NSUInteger level,
-                            NSUInteger slice, NAMDirectTexture* first, NAMDirectTexture* second, const piano_video_codec& uniforms)
+                            NSUInteger slice, NAMDirectTexture* first, NAMDirectTexture* second, NSData* uniforms)
 {
     auto pipeline = directCodecPipeline(commands.device, fragment, target.pixelFormat);
     auto* pass = [MTLRenderPassDescriptor new];
@@ -201,7 +202,8 @@ static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment
     [encoder setRenderPipelineState:pipeline];
     [encoder setFragmentTexture:first atIndex:0];
     [encoder setFragmentTexture:second ?: first atIndex:1];
-    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    [encoder setVertexBytes:uniforms.bytes length:uniforms.length atIndex:0]; // video_planar_vs
+    [encoder setFragmentBytes:uniforms.bytes length:uniforms.length atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
 }
@@ -272,11 +274,17 @@ static void directDecode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     uniforms.slice = u32(slice);
     NSString* fragment = codec.kind == PIANO_VIDEO_PVRTC ? @"pvrtc_decode_fs" :
         texture.textureType == MTLTextureType3D ? @"volume_decode_fs" : @"video_decode_fs";
+    auto* data = [NSData dataWithBytes:&uniforms length:sizeof uniforms];
+    if (!hold && tex::video_planar(codec)) { // the picture of a video layer, at up to the display's rate
+        const auto planar = tex::video_planar_uniforms(uniforms);
+        fragment = codec.flags & PIANO_VIDEO_SRGB ? @"video_planar_srgb_fs" : @"video_planar_fs";
+        data = [NSData dataWithBytes:&planar length:sizeof planar];
+    }
     auto* companion = directCompanion(texture, codec);
     auto* first = directRawPlane(texture, codec, 0, level, slice);
     auto* second = codec.planes > 1 ? directRawPlane(texture, codec, 1, level, slice) : nil;
     [commands recordConversions:^{
-        directCodecPass(commands, fragment, companion->image, level, slice, first, second, uniforms);
+        directCodecPass(commands, fragment, companion->image, level, slice, first, second, data);
     }];
 }
 
@@ -294,8 +302,9 @@ static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     for (unsigned plane = 0; plane < codec.planes; ++plane) {
         uniforms.plane = plane;
         auto* target = directRawPlane(texture, codec, plane, level, slice);
+        auto* data = [NSData dataWithBytes:&uniforms length:sizeof uniforms];
         [commands recordConversions:^{
-            directCodecPass(commands, volume ? @"volume_encode_fs" : @"video_encode_fs", target, 0, volume ? slice : 0, source, nil, uniforms);
+            directCodecPass(commands, volume ? @"volume_encode_fs" : @"video_encode_fs", target, 0, volume ? slice : 0, source, nil, data);
         }];
     }
 }
@@ -381,8 +390,47 @@ static NAMDirectTexture* directTightTexture(NAMDirectEncoder* encoder, NAMDirect
     return companion->sampled;
 }
 
+// The CPU wrote through one of our textures, without a lock of the surface (surfacesWritten).
+static void directNoteSurfaceWrite(uint32_t surface)
+{
+    std::lock_guard lock(gDirectDeviceState->surfaceRefMutex);
+    if (gDirectDeviceState->surfaceRefs.contains(surface))
+        gDirectDeviceState->surfacesWritten.insert(surface);
+}
+
+// Whether the companion holds the surface's picture of now: a video layer is composed for every picture of the display,
+// a still or a slower video again and again. If not, the caller decodes it in `commands`.
+// Every writer outside this process moves the seed: a CPU lock, a device's unlock, the submission of a GPU job. A write
+// of our own moves it at its submission only, which may come after this, so a surface we write is always decoded.
+static bool directHoldsPicture(NAMDirectCommandBuffer* commands, NAMDirectTexture* texture, const tex::VideoCodec& codec,
+                               NAMDirectCompanion* companion)
+{
+    IOSurfaceRef surface = texture.iosurface;
+    if (!surface || codec.extended())
+        return false;
+    const auto seed = IOSurfaceGetSeed(surface); // before the decode: a write from here on makes it an old one
+    {
+        std::lock_guard lock(gDirectDeviceState->surfaceRefMutex);
+        if (gDirectDeviceState->surfacesWritten.contains(IOSurfaceGetID(surface)))
+            return false;
+    }
+    const void* queue = (__bridge const void*)commands.queue;
+    // A buffer that is enqueued already may run before the one that decoded.
+    const bool follows = commands.status == MTLCommandBufferStatusNotEnqueued;
+    auto decodes = [commands decodes]; // no lock of the buffer inside the texture's
+    @synchronized(texture) {
+        if (companion->decoded && *companion->decoded && !companion->drawn && companion->seed == seed &&
+            companion->queue == queue && follows)
+            return true;
+        companion->decoded = std::move(decodes);
+        companion->queue = queue;
+        companion->seed = seed;
+    }
+    return false;
+}
+
 // What a shader of `encoder` binds for `texture`. `writes`: the shader may store to it (XR formats; a store to
-// a video format has no effect on Apple's device either). Decodes once per encoder.
+// a video format has no effect on Apple's device either). Decodes once per encoder at most.
 static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
 {
     if (directTightPlane(texture))
@@ -393,7 +441,8 @@ static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirec
     auto* companion = directCompanion(texture, *codec);
     auto found = std::ranges::find_if(encoder->_conversions, [&](const auto& item) { return item.texture == texture; });
     if (found == encoder->_conversions.end()) {
-        for (NSUInteger level = 0; level < texture.mipmapLevelCount; ++level)
+        const bool held = directHoldsPicture(encoder.commandBuffer, texture, *codec, companion);
+        for (NSUInteger level = 0; !held && level < texture.mipmapLevelCount; ++level)
             for (NSUInteger slice = 0; slice < directCodedSlices(texture, level); ++slice)
                 directDecode(encoder.commandBuffer, texture, *codec, level, slice, false);
         encoder->_conversions.push_back({texture, 0, texture.mipmapLevelCount, 0, directCodedSlices(texture, 0), false});
@@ -645,7 +694,9 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
             item.loaded = load;
             item.action = action;
         }
-        return directCompanion(texture, *codec)->image;
+        auto* companion = directCompanion(texture, *codec);
+        @synchronized(texture) { companion->drawn = true; }
+        return companion->image;
     };
     for (NSUInteger i = 0; i < 8; ++i) {
         auto* input = descriptor.colorAttachments[i];

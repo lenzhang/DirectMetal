@@ -233,7 +233,7 @@ static void dm188(id<MTLDevice> device, char** argv)
         require(site == std::array{x, y}, "dm188 the surface's chroma place");
     }
 
-    // A 4:2:0 surface is decoded for every draw that samples it: Apple's device places the chroma and converts each texel
+    // A 4:2:0 surface is sampled decoded: Apple's device places the chroma and converts each texel
     // before the sampler filters, which the hardware's own two-plane fetch does not.
     // The mock reads on past a draw's own descriptors, so what it counts can include an earlier draw's.
     Surface nv12('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
@@ -268,16 +268,91 @@ static void dm188(id<MTLDevice> device, char** argv)
         uint64_t image = 0;
         for (unsigned i = 0; i < 3; ++i) {
             auto surface = frame.iosurface;
+            IOSurfaceLock(surface, 0, nullptr);
             auto* y = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
             auto* uv = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
             y[0] = uint8_t(19 + i);
             uv[0] = uint8_t(103 - i);
+            IOSurfaceUnlock(surface, 0, nullptr);
             const auto result = sampling(frame);
             expect(result.size() == 2 && result[0].sampledCount >= 2 && result[1].sampled[0] == result[0].target &&
                    (!i || result[0].target == image), "dm188 fresh 420f decode after producer release", result);
             image = result[0].target;
             require(y[0] == 19 + i && uv[0] == 103 - i, "dm188 sampling preserves both planes");
+            // The same picture again: the companion still holds it, for one queue.
+            const auto again = sampling(frame);
+            expect(again.size() == 1 && again[0].sampled[0] == image, "dm188 an unchanged picture is not decoded again", again);
         }
+        // A reader's lock changes nothing. Another queue may run before the decode.
+        IOSurfaceLock(frame.iosurface, kIOSurfaceLockReadOnly, nullptr);
+        IOSurfaceUnlock(frame.iosurface, kIOSurfaceLockReadOnly, nullptr);
+        expect(sampling(frame).size() == 1, "dm188 a read lock keeps the picture", {});
+        const auto use = ^(id<MTLCommandBuffer> commands) { draw(commands, screen, target, frame, MTLLoadActionClear); };
+        auto other = [device newCommandQueue];
+        expect(run(other, use).size() == 2, "dm188 another queue decodes for itself", {});
+        expect(run(other, use).size() == 1, "dm188 and then holds the picture", {});
+        // A buffer with an earlier place in the queue than the one that decodes, and a decode that is not committed.
+        const auto change = [&] {
+            IOSurfaceLock(frame.iosurface, 0, nullptr);
+            IOSurfaceUnlock(frame.iosurface, 0, nullptr);
+        };
+        change();
+        auto early = [other commandBuffer];
+        [early enqueue];
+        expect(run(queue, use).size() == 2, "dm188 a new picture is decoded", {});
+        const auto both = run(other, ^(id<MTLCommandBuffer> commands) {
+            use(commands);
+            use(early);
+            [early commit];
+        });
+        expect(both.size() == 4, "dm188 no use of a decode that is not committed", both);
+        early = [other commandBuffer];
+        [early enqueue];
+        const auto late = run(other, ^(id<MTLCommandBuffer> commands) {
+            use(early);
+            [early commit];
+            use(commands);
+        });
+        expect(late.size() == 3, "dm188 a buffer enqueued before decodes, one after does not", late);
+        // A decode whose command buffer failed left nothing.
+        change();
+        @autoreleasepool {
+            auto failed = [other commandBuffer];
+            use(failed);
+            auto* open = [MTLRenderPassDescriptor renderPassDescriptor];
+            open.colorAttachments[0].texture = target;
+            auto encoder = [failed renderCommandEncoderWithDescriptor:open];
+            [failed commit];
+            [failed waitUntilCompleted];
+            require(encoder && failed.status == MTLCommandBufferStatusError, "dm188 failed decode");
+            [encoder endEncoding];
+        }
+        expect(run(other, use).size() == 2, "dm188 a failed decode is made again", {});
+        // What this process writes is decoded every time: its seed moves no sooner than its submission.
+        auto raw = [device newTextureWithDescriptor:describe(MTLPixelFormatR8Unorm, 256, 32) iosurface:frame.iosurface plane:0];
+        auto luminance = pipeline(MTLPixelFormatR8Unorm);
+        require(raw, "dm188 raw plane");
+        run(other, ^(id<MTLCommandBuffer> commands) { draw(commands, luminance, raw, plain, MTLLoadActionClear); });
+        expect(run(other, use).size() == 2 && run(other, use).size() == 2, "dm188 a surface of our own is always decoded", {});
+    }
+    for (bool stores : {false, true}) { // a pass leaves something else in the companion
+        Surface surface('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
+        auto drawn = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:surface.ref plane:0];
+        expect(sampling(drawn).size() == 2 && sampling(drawn).size() == 1, "dm188 held before the pass", {});
+        auto state = pipeline(500);
+        run(queue, ^(id<MTLCommandBuffer> commands) {
+            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = drawn;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = stores ? MTLStoreActionStore : MTLStoreActionDontCare;
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:state];
+            [encoder setFragmentSamplerState:sampler atIndex:1];
+            [encoder setFragmentTexture:plain atIndex:3];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder endEncoding];
+        });
+        expect(sampling(drawn).size() == 2 && sampling(drawn).size() == 2, "dm188 decoded after a pass drew into it", {});
     }
     const auto retired = readStats();
     std::printf("dm-188: frame backing before=%llu peak=%llu after=%llu peak-transient=%llu imports=%llu/%llu\n",

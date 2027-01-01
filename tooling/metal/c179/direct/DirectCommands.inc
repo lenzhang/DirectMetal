@@ -576,6 +576,7 @@ struct DirectHeapCBMatch {
 - (void)retainResource:(id)resource usage:(MTLResourceUsage)usage;
 - (void)holdReference:(id)object;
 - (void)trackRange:(const DirectRange&)range write:(bool)write __attribute__((objc_direct));
+- (std::shared_ptr<std::atomic<bool>>)decodes __attribute__((objc_direct));
 - (void)retainScene:(DirectSceneRef)scene;
 - (void)updateFence:(id<MTLFence>)fence;
 - (void)waitForFence:(id<MTLFence>)fence;
@@ -1921,6 +1922,7 @@ struct DirectCallbacks {
     bool _pendingComputeBarrier;
     std::vector<uint32_t> _writtenSurfaces;   // Frozen at commit, still needed after markSubmitted.
     bool _writesCPUReadableSurface;   // A write to a non-drawable CPU-readable shared IOSurface.
+    std::shared_ptr<std::atomic<bool>> _decodes; // What it decodes is there (NAMDirectCompanion::decoded).
     uint64_t _unsubmittedWrites;   // its place in DirectDeviceState::unsubmittedWrites, 0: none
     DirectScheduleReason _scheduleReason;
     bool _retirementNoted;
@@ -2177,6 +2179,14 @@ struct DirectCallbacks {
         _active = active;
     }
 }
+- (std::shared_ptr<std::atomic<bool>>)decodes
+{
+    @synchronized(self) {
+        if (!_decodes)
+            _decodes = std::make_shared<std::atomic<bool>>(false);
+        return _decodes;
+    }
+}
 - (void)trackRange:(const DirectRange&)range write:(bool)write
 {
     @synchronized(self) {
@@ -2204,8 +2214,11 @@ struct DirectCallbacks {
                     _writesCPUReadableSurface = true;
                 std::lock_guard refs(gDirectDeviceState->surfaceRefMutex);
                 auto found = gDirectDeviceState->surfaceRefs.find(range.surface);
-                if (found != gDirectDeviceState->surfaceRefs.end() && !found->second.empty())
+                if (found != gDirectDeviceState->surfaceRefs.end() && !found->second.empty()) {
                     _commandResidency->surfaces.note(found->second.front());
+                    if (write)
+                        gDirectDeviceState->surfacesWritten.insert(range.surface);
+                }
             }
         }
     }
@@ -4017,8 +4030,11 @@ struct DirectTaskResult {
             }
         }
         finalStatus = _status = _error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
-        if (finalStatus == MTLCommandBufferStatusError)
+        if (finalStatus == MTLCommandBufferStatusError) {
             stageFlags |= dstats::record_error;
+            if (_decodes)
+                _decodes->store(false);
+        }
         directStageStamp(_stage, dstats::stage_retired, retiredAt);
         directStageStamp(_stage, dstats::stage_gpu_done, gpuDoneAt);
         _stage.flags.store(stageFlags, std::memory_order_relaxed);
@@ -4275,6 +4291,8 @@ struct DirectTaskResult {
                     [(NAMDirectSharedEvent*)sig.event noteCommittedSignal:sig.value token:_signalToken];
         }
         _externallyGated = queueGated;
+        if (_decodes)   // what the queue gets from here on runs after them
+            _decodes->store(_accepted);
         if (!_writtenSurfaces.empty() && !_submittedMarked) {   // markSubmitted takes this buffer's lock: not before here
             std::lock_guard writes(gDirectDeviceState->unsubmittedMutex);
             _unsubmittedWrites = ++gDirectDeviceState->unsubmittedSerial;

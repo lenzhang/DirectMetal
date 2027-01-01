@@ -204,4 +204,27 @@ inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix
     return out;
 }
 
+// Whether video_planar_fs reads the format.
+constexpr bool video_planar(const VideoCodec& codec)
+{
+    return codec.kind == PIANO_VIDEO_PLANAR;
+}
+
+// The same conversion as video_decode_fs with these uniforms, for a picture that is only sampled (no PIANO_VIDEO_HOLD).
+inline piano_video_planar video_planar_uniforms(const piano_video_codec& codec)
+{
+    piano_video_planar out{};
+    const float sample = codec.flags & PIANO_VIDEO_TEN_IN_16 ? 65535.0f / (64.0f * 1023.0f) : 1.0f;
+    for (unsigned i = 0; i < 12; ++i)
+        out.rows[i] = codec.decode[i] * (i % 4 < 3 ? sample : 1.0f);
+    // Sample k covers the pixels 2k and 2k + 1 and sits at 2k + site; the centre of either is half a unit further.
+    const auto place = [](unsigned shift, float site, float& scale, float& offset) {
+        scale = shift ? .5f : 1.0f;
+        offset = shift ? .25f - .5f * site : 0.0f;
+    };
+    place(codec.shift_x, codec.site_x, out.scale_x, out.offset_x);
+    place(codec.shift_y, codec.site_y, out.scale_y, out.offset_y);
+    return out;
+}
+
 } // namespace piano::a830::tex
