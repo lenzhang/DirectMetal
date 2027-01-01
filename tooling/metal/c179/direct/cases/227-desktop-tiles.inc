@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-// dm-227: WindowServer's desktop is a '&BGA' surface at the panel's size, and the DPU scans the storage the GPU drew. Every pass
+// dm-227: WindowServer's desktop is a '&BGA' surface at the panel's size or that of a scaled mode (7/8 here: its surface has the room
+// for tiles), and the DPU scans the storage the GPU drew. Every pass
 // writes UBWC into the surface itself: the flags at its start and the tiles behind them, at the offsets SurfacePixels.h gives the
 // display. No other surface, no copy and no conversion stands between the draw and the panel. In the +real mode the kernel's device
 // information does not say tiles (native-gop-display-flip-compressed=0): the same surface gets rows.
@@ -7,11 +8,14 @@
 
 namespace dm227Fixture {
 
-constexpr unsigned width = 3200, height = 2136, pitch = width * 4, flags = 139264;
-constexpr size_t allocation = 27983872; // The desktop's own on the tablet.
+struct Mode { unsigned width, height, flags; size_t allocation; };
+constexpr Mode modes[] = {{3200, 2136, 139264, 27983872},   // the desktop's own on the tablet
+                          {2800, 1869, 94208, 21233664}};
 
-IOSurfaceRef desktop()
+IOSurfaceRef desktop(const Mode& mode)
 {
+    const auto [width, height, flags, allocation] = mode;
+    const unsigned pitch = width * 4;
     auto* plane = @{(__bridge NSString*)kIOSurfacePlaneWidth: @(width), (__bridge NSString*)kIOSurfacePlaneHeight: @(height),
         (__bridge NSString*)kIOSurfacePlaneOffset: @0, (__bridge NSString*)kIOSurfacePlaneBytesPerRow: @(pitch),
         (__bridge NSString*)kIOSurfacePlaneSize: @(pitch * height), (__bridge NSString*)kIOSurfacePlaneBytesPerElement: @4};
@@ -58,14 +62,16 @@ std::vector<Target> targets()
 
 } // namespace dm227Fixture
 
-static void dm227(id<MTLDevice> device, char** argv)
+static void dm227Desktop(id<MTLDevice> device, char** argv, const dm227Fixture::Mode& mode)
 {
     using namespace dm227Fixture;
+    const auto [width, height, flags, allocation] = mode;
+    const auto earlier = targets().size();
     auto pipeline = renderPipeline(device, library(device, argv[2]), MTLPixelFormatBGRA8Unorm, false, false, false);
     auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
     auto queue = [device newCommandQueue];
     require(pipeline && vertex && queue, "dm227 render objects");
-    IOSurfaceRef surfaces[]{desktop(), desktop()};
+    IOSurfaceRef surfaces[]{desktop(mode), desktop(mode)};
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                     width:width height:height mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
@@ -88,14 +94,15 @@ static void dm227(id<MTLDevice> device, char** argv)
     }
     const auto after = readStats();
     require(after.surfacesCreated == before.surfacesCreated, "dm227 a frame made another IOSurface");
-    const auto drawn = targets();
+    auto drawn = targets();
+    drawn.erase(drawn.begin(), drawn.begin() + earlier);
     require(!drawn.empty(), "dm227 the trace has no colour target");
     if (std::getenv("PIANO_PHASE3_HOST_DESKTOP_ROWS")) {
         for (const auto& target : drawn)
             require(!target.flag, "dm227 the pass writes tiles the display reads as rows");
         for (auto surface : surfaces)
             CFRelease(surface);
-        printf("dm227: %zu passes into the rows of 2 desktop surfaces\n", drawn.size());
+        printf("dm227: %ux%u: %zu passes into the rows of 2 desktop surfaces\n", width, height, drawn.size());
         return;
     }
     require(after.blits == before.blits && after.linearCopies == before.linearCopies && after.dispatches == before.dispatches,
@@ -105,5 +112,12 @@ static void dm227(id<MTLDevice> device, char** argv)
         require(target.flag && target.image == target.flag + flags, "dm227 the pass does not write the panel's tiles");
     for (auto surface : surfaces)
         CFRelease(surface);
-    printf("dm227: 4 frames on 2 desktop surfaces, %zu passes into their UBWC tiles, no surface, copy or conversion made\n", drawn.size());
+    printf("dm227: %ux%u: 4 frames on 2 desktop surfaces, %zu passes into their UBWC tiles, no surface, copy or conversion made\n", width,
+           height, drawn.size());
+}
+
+static void dm227(id<MTLDevice> device, char** argv)
+{
+    for (const auto& mode : dm227Fixture::modes)
+        dm227Desktop(device, argv, mode);
 }

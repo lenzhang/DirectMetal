@@ -304,11 +304,11 @@ constexpr bool ubwcTiles(bool desktopTiles, uint32_t cacheMode, bool initialized
 }
 
 // An '&BGA' surface advertises Apple's lossless compression. What Direct drew there is surfacePixels' answer, which both ends
-// evaluate: UBWC in the panel's own frames, else BGRA rows in plane 0 (any aux data lies beyond the visible pixels).
+// evaluate: UBWC in a desktop's frames, else BGRA rows in plane 0 (any aux data lies beyond the visible pixels).
 constexpr void placeLossless(Surface &s, uint32_t compressionType, uint64_t surfaceBytes, bool tiles)
 {
   if (s.layout != Layout::compressed) return;
-  s.ubwc = surfacePixels({s.fourcc, s.planes, compressionType, s.offset, s.width, s.height, s.bytesPerElement, surfaceBytes}, tiles);
+  s.ubwc = surfacePixels({s.fourcc, s.planes, compressionType, s.offset, s.width, s.height, s.bytesPerElement, surfaceBytes}, tiles, true);
   if (!s.ubwc.compressed()) return;
   s.offset = s.ubwc.offset;
   s.rowBytes = s.ubwc.bytesPerRow;

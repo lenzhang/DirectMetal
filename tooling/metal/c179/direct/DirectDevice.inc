@@ -1409,6 +1409,7 @@ typedef struct {
 @end
 
 static bool directDesktopTiles() { return gDirectDeviceState->backend->compute->desktop_tiles(); }
+static bool directScaledTiles() { return gDirectDeviceState->backend->compute->scaled_tiles(); }
 #include "DirectSurface.inc"
 
 extern "C" void piano_render_import_stats(uint64_t*, uint64_t*, uint64_t*);

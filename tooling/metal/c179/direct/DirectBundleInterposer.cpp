@@ -1194,7 +1194,7 @@ IOReturn call(io_connect_t connection, uint32_t selector, const void* input, siz
         info->gmem_bytes = 12 << 20;
         info->gmem_base = 0x4000000;
         if (!std::getenv("PIANO_PHASE3_HOST_DESKTOP_ROWS"))
-            info->flags |= NativeAdrenoDeviceDesktopTiles;
+            info->flags |= NativeAdrenoDeviceDesktopTiles | NativeAdrenoDeviceScaledTiles;
         if (const auto* value = std::getenv("PIANO_PHASE3_HOST_VA_WINDOW")) {
             const auto window = std::strtoull(value, nullptr, 0);
             if (window >= 4096 && window <= info->va_size && !(window & 4095))
