@@ -1522,9 +1522,11 @@ static DirectRange directBufferRange(__unsafe_unretained NAMDirectBuffer* buffer
     NAMDirectTexture* image;
     NAMDirectTexture* sampled; // image through the texture's swizzle
     // The picture of the IOSurface that `image` holds (directHoldsPicture), under the texture's lock.
-    std::shared_ptr<const std::atomic<bool>> decoded; // the command buffer that decodes it: committed, and not failed
+    std::shared_ptr<const std::atomic<uint64_t>> decoded; // the place of the command buffer that decodes it
     const void* queue;
+    uint64_t seen; // when `seed` was first met, in ns
     uint32_t seed;
+    bool settled;  // it was decoded long enough after that
     bool drawn; // a pass had it as an attachment
 }
 @end

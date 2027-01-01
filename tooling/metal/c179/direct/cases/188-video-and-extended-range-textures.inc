@@ -55,6 +55,8 @@ MTLTextureDescriptor* describe(NSUInteger format, NSUInteger width, NSUInteger h
 
 using Draws = std::vector<DirectHostKernelDraw>;
 
+void settle() { usleep(120'000); } // longer than directPictureSettles
+
 Draws run(id<MTLCommandQueue> queue, void (^record)(id<MTLCommandBuffer>))
 {
     const auto recordKernel = symbol<decltype(&piano_phase3_host_record_kernel)>("piano_phase3_host_record_kernel");
@@ -279,10 +281,13 @@ static void dm188(id<MTLDevice> device, char** argv)
                    (!i || result[0].target == image), "dm188 fresh 420f decode after producer release", result);
             image = result[0].target;
             require(y[0] == 19 + i && uv[0] == 103 - i, "dm188 sampling preserves both planes");
-            // The same picture again: the companion still holds it, for one queue.
-            const auto again = sampling(frame);
-            expect(again.size() == 1 && again[0].sampled[0] == image, "dm188 an unchanged picture is not decoded again", again);
         }
+        // A picture this new may still be written. Once it has stood for a while the companion keeps it, for one queue.
+        expect(sampling(frame).size() == 2, "dm188 a picture just written is decoded again", {});
+        settle();
+        expect(sampling(frame).size() == 2, "dm188 the decode that is kept", {});
+        const auto again = sampling(frame);
+        expect(again.size() == 1 && again[0].sampled[0] == image, "dm188 an unchanged picture is not decoded again", again);
         // A reader's lock changes nothing. Another queue may run before the decode.
         IOSurfaceLock(frame.iosurface, kIOSurfaceLockReadOnly, nullptr);
         IOSurfaceUnlock(frame.iosurface, kIOSurfaceLockReadOnly, nullptr);
@@ -292,14 +297,15 @@ static void dm188(id<MTLDevice> device, char** argv)
         expect(run(other, use).size() == 2, "dm188 another queue decodes for itself", {});
         expect(run(other, use).size() == 1, "dm188 and then holds the picture", {});
         // A buffer with an earlier place in the queue than the one that decodes, and a decode that is not committed.
-        const auto change = [&] {
+        const auto change = [&] { // a new picture, met and then left alone for a while
             IOSurfaceLock(frame.iosurface, 0, nullptr);
             IOSurfaceUnlock(frame.iosurface, 0, nullptr);
+            expect(sampling(frame).size() == 2, "dm188 a new picture is decoded", {});
+            settle();
         };
         change();
         auto early = [other commandBuffer];
         [early enqueue];
-        expect(run(queue, use).size() == 2, "dm188 a new picture is decoded", {});
         const auto both = run(other, ^(id<MTLCommandBuffer> commands) {
             use(commands);
             use(early);
@@ -307,13 +313,22 @@ static void dm188(id<MTLDevice> device, char** argv)
         });
         expect(both.size() == 4, "dm188 no use of a decode that is not committed", both);
         early = [other commandBuffer];
+        auto middle = [other commandBuffer];
+        auto behind = [other commandBuffer];
         [early enqueue];
+        [middle enqueue];
+        [behind enqueue];
+        change();
         const auto late = run(other, ^(id<MTLCommandBuffer> commands) {
-            use(early);
+            use(middle);
+            [middle commit];
+            use(early);      // runs before the decode
             [early commit];
+            use(behind);     // the last decode noted is that of `early`, before it
+            [behind commit];
             use(commands);
         });
-        expect(late.size() == 3, "dm188 a buffer enqueued before decodes, one after does not", late);
+        expect(late.size() == 2 + 2 + 1 + 1, "dm188 only a buffer behind the decode uses it, enqueued or not", late);
         // A decode whose command buffer failed left nothing.
         change();
         @autoreleasepool {
@@ -333,11 +348,15 @@ static void dm188(id<MTLDevice> device, char** argv)
         auto luminance = pipeline(MTLPixelFormatR8Unorm);
         require(raw, "dm188 raw plane");
         run(other, ^(id<MTLCommandBuffer> commands) { draw(commands, luminance, raw, plain, MTLLoadActionClear); });
+        run(other, use);
+        settle();
         expect(run(other, use).size() == 2 && run(other, use).size() == 2, "dm188 a surface of our own is always decoded", {});
     }
     for (bool stores : {false, true}) { // a pass leaves something else in the companion
         Surface surface('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
         auto drawn = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:surface.ref plane:0];
+        sampling(drawn);
+        settle();
         expect(sampling(drawn).size() == 2 && sampling(drawn).size() == 1, "dm188 held before the pass", {});
         auto state = pipeline(500);
         run(queue, ^(id<MTLCommandBuffer> commands) {
@@ -352,6 +371,8 @@ static void dm188(id<MTLDevice> device, char** argv)
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [encoder endEncoding];
         });
+        sampling(drawn);
+        settle();
         expect(sampling(drawn).size() == 2 && sampling(drawn).size() == 2, "dm188 decoded after a pass drew into it", {});
     }
     const auto retired = readStats();

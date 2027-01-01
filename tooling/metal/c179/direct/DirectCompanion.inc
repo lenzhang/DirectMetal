@@ -400,8 +400,11 @@ static void directNoteSurfaceWrite(uint32_t surface)
 
 // Whether the companion holds the surface's picture of now: a video layer is composed for every picture of the display,
 // a still or a slower video again and again. If not, the caller decodes it in `commands`.
-// Every writer outside this process moves the seed: a CPU lock, a device's unlock, the submission of a GPU job. A write
-// of our own moves it at its submission only, which may come after this, so a surface we write is always decoded.
+// Every writer outside this process moves the seed: a CPU lock, a device's unlock, the submission of a GPU job. A CPU
+// writer moves it when it begins and not when it ends, so a picture decoded soon after its seed appeared may be half of
+// one and is decoded again (directPictureSettles). A write of our own moves it at its submission only, which may come
+// after this, so a surface we write is always decoded.
+static constexpr uint64_t directPictureSettles = 100'000'000; // ns
 static bool directHoldsPicture(NAMDirectCommandBuffer* commands, NAMDirectTexture* texture, const tex::VideoCodec& codec,
                                NAMDirectCompanion* companion)
 {
@@ -415,13 +418,18 @@ static bool directHoldsPicture(NAMDirectCommandBuffer* commands, NAMDirectTextur
             return false;
     }
     const void* queue = (__bridge const void*)commands.queue;
-    // A buffer that is enqueued already may run before the one that decoded.
-    const bool follows = commands.status == MTLCommandBufferStatusNotEnqueued;
+    // Core Animation enqueues each buffer as it makes it. One that is not enqueued yet comes after all that are.
+    const auto place = [commands place];
+    const auto now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     auto decodes = [commands decodes]; // no lock of the buffer inside the texture's
     @synchronized(texture) {
-        if (companion->decoded && *companion->decoded && !companion->drawn && companion->seed == seed &&
-            companion->queue == queue && follows)
+        const bool known = companion->decoded && companion->seed == seed;
+        const uint64_t decoded = known ? companion->decoded->load() : 0;
+        if (decoded && companion->settled && !companion->drawn && companion->queue == queue && (!place || decoded < place))
             return true;
+        if (!known)
+            companion->seen = now;
+        companion->settled = now - companion->seen >= directPictureSettles;
         companion->decoded = std::move(decodes);
         companion->queue = queue;
         companion->seed = seed;
