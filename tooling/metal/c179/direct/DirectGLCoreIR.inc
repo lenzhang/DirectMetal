@@ -18,6 +18,7 @@
 @property(nonatomic, copy) NSData* glIR;                     // the record as it arrived
 @property(nonatomic, strong) dispatch_data_t functionInputs; // the renderer's inputs description
 @property(nonatomic, copy) NSData* glPluginReturn;           // a variant: the generator's return data
+@property(nonatomic, copy) NSString* clKernel;               // the record is this OpenCL kernel's AIR (DirectOpenCL.inc)
 @end
 
 // nil, with the refusal in the failure log and the same classification a source compile refusal gets.
@@ -32,19 +33,21 @@ static id<MTLFunction> directGLRefuse(const char* operation, const std::string& 
     return nil;
 }
 
+// clKernel names the function of a record that is an OpenCL kernel's AIR.
 static id<MTLFunction> directGLFunction(id<MTLDevice> device, NSData* record, dispatch_data_t inputs,
-                                        MTLFunctionType stage, NSData* pluginData, const char* operation)
+                                        MTLFunctionType stage, NSData* pluginData, const char* operation,
+                                        NSString* clKernel = nil)
 {
     if (stage != MTLFunctionTypeVertex && stage != MTLFunctionTypeFragment && stage != MTLFunctionTypeKernel)
         return directGLRefuse(operation, "unsupported GL function type");
     NSData* info = nil;
     std::string failure;
-    NSData* air = directGLTranslate(record, inputs, pluginData, NSUInteger(stage), &info, &failure);
+    NSData* air = directGLTranslate(record, inputs, pluginData, NSUInteger(stage), clKernel, &info, &failure);
     if (!air)
         return directGLRefuse(operation, failure);
     NSError* libraryError = nil;
     id<MTLLibrary> library = metalLibrary(device, air, @"glcoreir", @[], &libraryError, false);
-    auto* entry = library ? (NAMDirectFunction*)[library newFunctionWithName:@"__main"] : nil;
+    auto* entry = library ? (NAMDirectFunction*)[library newFunctionWithName:clKernel ?: @"__main"] : nil;
     if (!entry)
         return directGLRefuse(operation, library ? "the translated GL function did not load as AIR"
             : std::string("the translated GL function did not load as AIR: ") +
@@ -63,6 +66,7 @@ static id<MTLFunction> directGLFunction(id<MTLDevice> device, NSData* record, di
     function.glIR = record;
     function.functionInputs = inputs;
     function.glPluginReturn = info;
+    function.clKernel = clKernel;
     return function;
 }
 
@@ -95,7 +99,7 @@ static NSData* directGLRecord(const void* ir, const char* operation, bool& valid
     if ((kind != 1 && kind != 2) || ![data isKindOfClass:NSData.class] || !data.length || data.length > directGLLimit)
         return directGLRefuse("newFunctionWithPluginData", "invalid renderer variant");
     return directGLFunction(self.device, self.glIR, self.functionInputs, self.functionType, [data copy],
-                            "newFunctionWithPluginData");
+                            "newFunctionWithPluginData", self.clKernel);
 }
 @end
 

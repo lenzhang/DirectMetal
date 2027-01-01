@@ -311,6 +311,7 @@ static void directRegisterReflectionProtocols()
 
 @interface NAMDirectComputeReflection : MTLComputePipelineReflection
 @property(nonatomic,copy) NSArray<NAMDirectArgument*>* entries;
+@property(nonatomic,copy) NSData* pluginReturnData; // of an OpenCL kernel's variant: where its arguments are
 @end
 
 @implementation NAMDirectComputeReflection
@@ -318,7 +319,6 @@ static void directRegisterReflectionProtocols()
 - (NSArray<id<MTLBinding>>*)bindings { return (NSArray*)_entries; }
 - (NSDictionary*)performanceStatistics { return @{}; }
 - (uint64_t)usageFlags { return 0; }
-- (NSData*)pluginReturnData { return nil; }
 @end
 
 // OpenGL's renderer asks a pipeline's reflection for the GL code generator's return data per stage
@@ -591,6 +591,8 @@ static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePip
 
     auto* reflection = [NAMDirectComputeReflection new];
     reflection.entries = directBuildReflectionArguments(decoded[@"bindings"], function);
+    if ([function isKindOfClass:NAMDirectGLFunction.class])
+        reflection.pluginReturnData = ((NAMDirectGLFunction*)function).glPluginReturn;
     return reflection;
 }
 

@@ -161,9 +161,10 @@ static constexpr Silent silent[] = {
      "binaryData debugInstrumentationData exported* globalConstants* imported* libraryPath libraryUUID reflectionData "
      "relocations setDebugInstrumentationData: setRelocations: shaderValidationEnabled"},
     {"NAMDirectFunction", tools,
-     "bindings debugInstrumentationData filePath imported* lineNumber newFunctionWithPluginData:bitcodeType: relocations "
+     "bindings debugInstrumentationData filePath imported* lineNumber relocations "
      "renderTargetArrayIndexType setRelocations: unpackedFilePath"},
-    {"NAMDirectFunction", "nil: a pipeline's reflection is what this driver makes", "reflectionWithOptions:*"},
+    {"NAMDirectFunction", "nil: a pipeline's reflection is what this driver makes",
+     "reflectionWithOptions:binaryArchives: reflectionWithOptions:pipelineLibrary:"},
     {"NAMDirectIndirectRenderCommand", "an indirect command buffer for patches or meshes is not created",
      "drawPatches:* drawIndexedPatches:* drawMesh* setMeshBuffer:offset:atIndex: setObject*"},
     {"NAMDirectVisibleTable", "gap: buffers and tables bound inside a function table",

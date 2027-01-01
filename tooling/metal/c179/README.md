@@ -203,6 +203,17 @@ of that case are Apple's, measured on this Mac: `canGenerateMipmapLevels` is no 
 Apple's renderer down a path that ends the process on `glGenerateMipmap`), `commitAndHold` commits (Metal's
 commit with `wakeOnCommit` cleared), and `setLineWidth:` draws lines of that width (Apple's up to 16 pixels, Direct's up to 127.5).
 
+OpenCL is the same renderer. It hands the device OpenCL C through `newLibraryWithSource:options:error:` with the SPI option
+`sourceLanguage` 1 and the program's flags in `additionalCompilerArguments`; compiled as Metal it ends in `module
+'monolithic_metal' requires feature 'metal'`. `directCompileLibrary` gives the compiler Apple's arguments for it
+(`--driver-mode=openclc -x cl`, no `-std` and no fast-math flag). The renderer then asks each kernel for its arguments
+(`reflectionWithOptions:`, read from the AIR's own `air.kernel` list: an argument by value is `air.constant`, type 22) and for
+a variant (`newFunctionWithPluginData:bitcodeType:` 2). The variant is the system's `libGLDPlugin32023` again, which takes the
+kernel's AIR, puts three buffers of the renderer before the program's own and returns where each argument went; the compute
+pipeline's reflection answers that as `pluginReturnData`. An OpenCL kernel calls a function for every built-in, so all of them
+are inlined before the AIR reader sees it. `DirectOpenCL.inc` and the files of the OpenGL path hold this.
+`dm-260-opencl` runs the system's OpenCL on the Direct device and compares the description of 36 arguments with Apple's driver.
+
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
 both bundle types it checks automatic and placement heaps, concurrent and

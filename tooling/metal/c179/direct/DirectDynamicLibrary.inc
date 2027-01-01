@@ -42,6 +42,23 @@ static void directAppendLibraries(std::vector<native::LinkedAirFunction>& links,
     }
 }
 
+// OpenCL C comes through the same call: Apple's OpenCL sets the source language to 1 (Metal is 0) and has the language
+// version, the extensions and the program's own options in additionalCompilerArguments. These are the arguments Apple's
+// driver hands the compiler with them. No Metal option belongs here: -std=metal is refused for OpenCL C, and floating
+// point follows the program's options (-cl-fast-relaxed-math), whatever fastMathEnabled says.
+static bool directIsOpenCL(MTLCompileOptions* options)
+{
+    const SEL languageSel = sel_registerName("sourceLanguage");
+    return [options respondsToSelector:languageSel] && ((NSInteger (*)(id, SEL))objc_msgSend)(options, languageSel) == 1;
+}
+static NSString* directOpenCLArguments()
+{
+    NSString* modules = [NSTemporaryDirectory() stringByAppendingPathComponent:@"m2v-msl"];
+    return [NSString stringWithFormat:@"--driver-mode=openclc -x cl -working-directory %@ %@",
+        compileArgument(NSFileManager.defaultManager.currentDirectoryPath ?: @"/"),
+        compileArgument([@"-fmodules-cache-path=" stringByAppendingString:modules])];
+}
+
 static NSData* directCompileLibrary(id<MTLDevice> device, NSString* source, MTLCompileOptions* options, NSError** error)
 {
     // The source compiler fragment (DirectSourceCompiler.inc) is cut from the unpatched adapter, before the frontend
@@ -52,7 +69,7 @@ static NSData* directCompileLibrary(id<MTLDevice> device, NSString* source, MTLC
     // app wrote for a later one.
     if (!options)
         options = [MTLCompileOptions new];
-    NSString* arguments = compileArguments(options);
+    NSString* arguments = directIsOpenCL(options) ? directOpenCLArguments() : compileArguments(options);
     if (options.libraryType == MTLLibraryTypeDynamic) {
         if (!options.installName.length) {
             if (error) *error = directError(@"A dynamic Metal library needs an install name", MTLLibraryErrorDomain);

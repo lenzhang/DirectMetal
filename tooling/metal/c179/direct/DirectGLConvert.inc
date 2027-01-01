@@ -1,11 +1,14 @@
-// Part of DirectGLCompiler.inc (inside its anonymous namespace): one GLSL record to AIR.
+// Part of DirectGLCompiler.inc (inside its anonymous namespace): one GLSL record, or one OpenCL kernel, to AIR.
 #include <CommonCrypto/CommonDigest.h>
 
 // Caller holds the compiler lock. One LLVM context and module per translation; every object is disposed.
 // Fills out.air, or leaves it nil with out.failure naming why; out.info is the code generator's return data
 // for a variant (the property list the GL renderer reads back from the pipeline reflection).
+//
+// clKernel names the function of an OpenCL kernel, empty for GLSL. The renderer's generator takes the AIR the OpenCL
+// compiler made where it takes a GLCoreIR record, without the length in front, and always as a variant.
 static void directGLTranslateLocked(NSData* ir, dispatch_data_t inputs, NSData* variant, NSUInteger stage,
-                                    DirectGLTranslation& out)
+                                    const std::string& clKernel, DirectGLTranslation& out)
 {
     auto& a = directGLAPIs();
     auto& failure = out.failure;
@@ -14,14 +17,17 @@ static void directGLTranslateLocked(NSData* ir, dispatch_data_t inputs, NSData* 
         failure = why;
         return;
     }
-    if (ir.length < 8 || ir.length > directGLLimit || variant.length > directGLLimit ||
+    const size_t prefix = clKernel.empty() ? 4 : 0;
+    const char* const main = clKernel.empty() ? "__main" : clKernel.c_str();
+    if (ir.length < 8 || ir.length > directGLLimit || variant.length > directGLLimit || (!prefix && !variant.length) ||
         (inputs && dispatch_data_get_size(inputs) > 2 + 2 * UINT16_MAX) || stage < 1 || stage > 3) {
         failure = "bad request";
         return;
     }
-    uint32_t size;
-    memcpy(&size, ir.bytes, 4);
-    if (size != ir.length - 4) {
+    uint32_t size = uint32_t(ir.length);
+    if (prefix)
+        memcpy(&size, ir.bytes, 4);
+    if (size != ir.length - prefix) {
         failure = "GLVM length mismatch";
         return;
     }
@@ -92,10 +98,10 @@ static void directGLTranslateLocked(NSData* ir, dispatch_data_t inputs, NSData* 
         }
     } else {
         cleanup.module = a.oglCodeGenServiceGenerateIRWithPluginDataAndPluginReturnData(
-            cleanup.context, bytes + 4, size, variant.bytes, variant.length, &returned, &returnedSize);
+            cleanup.context, bytes + prefix, size, variant.bytes, variant.length, &returned, &returnedSize);
     }
     static const char* const stages[] = {"", "air.vertex", "air.fragment", "air.kernel"};
-    if (!cleanup.module || !a.LLVMGetNamedFunction(cleanup.module, "__main") ||
+    if (!cleanup.module || !a.LLVMGetNamedFunction(cleanup.module, main) ||
         a.LLVMGetNamedMetadataNumOperands(cleanup.module, stages[stage]) != 1) {
         failure = "missing entry or stage mismatch";
         return;
@@ -153,6 +159,22 @@ static void directGLTranslateLocked(NSData* ir, dispatch_data_t inputs, NSData* 
     }
     // GLVM emits the pre-SSA shader. Promote local aggregates and inline the generator's wrapper.
     cleanup.passManager = a.LLVMCreatePassManager();
+    if (!clKernel.empty()) {
+        // An OpenCL kernel calls a function for every built-in and for its own body, some of them not to be inlined. The
+        // AIR reader takes calls of functions in the same module only from Metal's visible functions, and OpenCL has no
+        // recursion: inline them all.
+        const unsigned never = a.LLVMGetEnumAttributeKindForName("noinline", 8);
+        void* always = a.LLVMCreateEnumAttribute(
+            cleanup.context, a.LLVMGetEnumAttributeKindForName("alwaysinline", 12), 0);
+        constexpr unsigned ofFunction = ~0u; // LLVMAttributeFunctionIndex
+        for (void* function = a.LLVMGetFirstFunction(cleanup.module); function; function = a.LLVMGetNextFunction(function)) {
+            if (a.LLVMIsDeclaration(function))
+                continue;
+            a.LLVMRemoveEnumAttributeAtIndex(function, ofFunction, never);
+            a.LLVMAddAttributeAtIndex(function, ofFunction, always);
+        }
+        a.LLVMAddAlwaysInlinerPass(cleanup.passManager);
+    }
     a.LLVMAddScalarReplAggregatesPass(cleanup.passManager);
     a.LLVMAddFunctionInliningPass(cleanup.passManager);
     a.LLVMAddInstructionCombiningPass(cleanup.passManager);
@@ -179,13 +201,14 @@ static void directGLTranslateLocked(NSData* ir, dispatch_data_t inputs, NSData* 
 // The entry point: serialized, on a 16 MiB stack, kept by content. nil with *failure naming why: the system
 // compiler is missing, the record is malformed or the generator refuses it.
 static NSData* directGLTranslate(NSData* ir, dispatch_data_t inputs, NSData* variant, NSUInteger stage,
-                                 NSData** info, std::string* failure)
+                                 NSString* clKernel, NSData** info, std::string* failure)
 {
     if (info) *info = nil;
     failure->clear();
     auto translation = std::make_shared<DirectGLTranslation>();
+    const std::string kernel = clKernel.UTF8String ?: "";
     const bool ran = onLargeStack(directGLLock, ^(void) {
-        directGLTranslateLocked(ir, inputs, variant, stage, *translation);
+        directGLTranslateLocked(ir, inputs, variant, stage, kernel, *translation);
     });
     if (!ran) {
         *failure = "the GL compiler did not answer in time";
