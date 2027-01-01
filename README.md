@@ -99,13 +99,13 @@ flowchart TB
 | ✅ | 渲染、计算与复制 | 直接提交 PM4，支持分块渲染、缓冲区和纹理复制。 |
 | ✅ | 桌面输出 | 支持线性帧与符合条件的 UBWC5 压缩帧，显示引擎可直接读取压缩帧。 |
 | ✅ | 浏览器图形 | WebKit 通过 Mac2、Chromium 的 ANGLE 通过 Mac1 启用 ES 3 / WebGL 2。图集另有 Chrome WebGPU 实测画面。 |
-| ✅ | Metal 3 / Metal 4 核心路径 | `MTLGPUFamilyMetal3`、`MTLGPUFamilyMetal4`、`Apple2/3/6/7` 与 `Mac2` 返回真；默认启用 Argument Buffers Tier 2、Read-Write Textures Tier 2（含顶点、片元与计算阶段的 32 位 `R32Uint`/`R32Sint` 纹理原子操作及纯 `ShaderAtomic` 用途纹理）、间接命令缓冲区（ICB）、光栅化速率图（RRM）与 `MTL4CommandQueue`/`MTL4Compiler`；动态缓冲区指针采用 `CompactResidentTable` 紧凑循环，保留只读指针片元着色器的硬件 `EARLY_Z`/LRZ 与跨绘制常量块复用。 |
+| ✅ | Metal 3 / Metal 4 核心路径 | `MTLGPUFamilyMetal3`、`MTLGPUFamilyMetal4`、`Apple1/2/3/6/7` 与 `Mac2` 返回真；默认启用 Argument Buffers Tier 2、Read-Write Textures Tier 2（含顶点、片元与计算阶段的 32 位 `R32Uint`/`R32Sint` 纹理原子操作及纯 `ShaderAtomic` 用途纹理）、间接命令缓冲区（ICB）、光栅化速率图（RRM）与 `MTL4CommandQueue`/`MTL4Compiler`；动态缓冲区指针采用 `CompactResidentTable` 紧凑循环，保留只读指针片元着色器的硬件 `EARLY_Z`/LRZ 与跨绘制常量块复用。 |
 | ✅ | 网格与对象着色器（Mesh / Object） | 默认启用 `supportsMeshShaders`、`supportsMeshRenderDynamicLibraries` 与 `supportsFunctionPointersFromMesh`；支持直接、非整除部分对象线程组（`drawMeshThreads:` 边缘分块）与间接绘制，以及 Metal 3 / Metal 4 下 Object、Mesh、Fragment 三阶段的动态库与可见函数表（ICB 内网格绘制与网格顶点放大仍返回假）。 |
 | ✅ | 稀疏堆、稀疏纹理与 Placement Sparse | 默认启用 `supportsSparseHeaps`、`supportsSparseTextures` 与 `supportsPlacementSparse`（64 KiB 页块，着色器 `sparse_color::resident()` 由硬件直接回答，支持 Metal 3 资源状态编码器与 Metal 4 队列页映射更新）。 |
 | 🟡 | 光线追踪（Compute Raytracing） | 默认启用计算阶段 `supportsRaytracing`（BVH 构建、更新、复制、压缩、相交函数表与 Ray Query）；渲染阶段光线追踪（`supportsRaytracingFromRender`）与 `MTLHeap` 加速结构子分配仍返回假。 |
-| 🟡 | Apple1 · 地图 | 返回假。W-310 测试中，启用 Apple1 时，VectorKit 选择显式 imageblock 路径，**1,001/1,001** 个命令缓冲区失败。关闭后对照组为 **0/193**。 |
+| 🟡 | Apple1 · 手写与地图 | 返回真（仅主机验证，待平板验证）。PencilKit 等框架以 Apple1 判断帧缓冲读取；返回假时，书写中较早的笔迹会消失。VectorKit 随之选择的显式 imageblock 片元着色器与 `imageblockSampleLength` 渲染通道已实现（数据存放在隐藏的无内存颜色附件中）。带自有 imageblock 的 tile 函数仍不可用。 |
 | 🟡 | Apple4 / Apple5 · 背景模糊 | 两者均返回假。启用 Apple4 会使 Core Animation 选择计算着色器模糊，实测 **14.1 ms/帧**，片元着色器路径为 **4.1 ms/帧**。真机还出现过桌面花屏。 |
-| 🟡 | Tile 函数 | 仅支持隐式 imageblock，显式 `imageblockSampleLength` 和通用 tile shader 仍不可用。 |
+| 🟡 | Tile 函数 | tile 函数仅支持隐式 imageblock。片元函数可使用显式 imageblock，每 16 字节占用一个空闲颜色附件；通用 tile shader 仍不可用。 |
 | ✅ | MLX | 支持 `simdgroup_matrix` 8×8 矩阵乘加、任意位宽整数归约与相邻半字双分量 `ISAM` 合并读取，吞吐量取决于模型及负载。 |
 | ❌ | 连续可变刷新率（VRR） | 系统可切换固定刷新率模式，驱动未提供自适应同步范围。 |
 
@@ -130,7 +130,7 @@ flowchart TB
 | 主机验证 | Blender 4.2–5.3 视口多通道管线（`dm-254`：离屏 `RGBA16Float` + `Depth32Float_Stencil8` + VS/FS 32 位图像原子 + 间接 `[[base_instance]]` + 折线叠加） | 管线编译、反射、双通道渲染与读回复制 **0 错误** |
 | 已报告，待复测 | 120 Hz 下拖动窗口，帧间隔中位数 | **p50 8.33 ms**。尚未测量从输入到显示的端到端延迟。 |
 | 已报告，待复测 | 桌面模糊，10 层 | **4.62 ms** |
-| 已报告，待复测 | 地图卫星视图，避开显式 imageblock 路径 | **50.7–65.2 fps**，命令缓冲区（CB）错误 0 次 |
+| 已报告，待复测 | 地图卫星视图（Apple1 为假时，未走显式 imageblock 路径） | **50.7–65.2 fps**，命令缓冲区（CB）错误 0 次 |
 | 待 Batch G 验收 | MLX `Qwen3-0.6B-4bit` · 预填充 / 解码 | **378 tok/s**（预填充目标为原来的 2.7×）/ **82–84 tok/s** |
 | 待 Batch G 验收 | MLX `Qwen2.5-3B-4bit` · 预填充 / 解码 | **84 / 22.4+ tok/s** |
 | 待签名产物核对 | 编译器动态库拆分前后体积 | 估算 **34.8 MB → 6.6 MB** |

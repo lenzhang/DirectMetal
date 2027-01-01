@@ -37,5 +37,6 @@ Mode 0 uses other shaders, whose textures are set.
 
 Measured on an M5 Pro, macOS 27.2: all parts pass. With `--fetch no`, 0 passes, 2 and 3 lose the first stroke in 118 of 120
 frames, and the page of 2 is black. (An Apple GPU cannot sample its own attachments, so the strokes are a little thinner there
-with `--fetch no`; the loss does not come from that, as 0 shows.) On a tablet with the driver of edbc5f9: `shaders` and `0` pass;
-2 and 3 have not run yet.
+with `--fetch no`; the loss does not come from that, as 0 shows.) On a tablet with the driver of 3c34c20 (Apple1 = NO):
+`shaders` and `0` pass, 2 and 3 lose the first stroke in 118 of 120 frames; with `--fetch yes` all pass. That confirmed the cause,
+and the driver answers Apple1 YES since.

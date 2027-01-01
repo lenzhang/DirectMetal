@@ -311,19 +311,36 @@ in its pure-Direct form), and the vfd `incomplete-primitives` test.
 
 ## GPU families and Core Animation's compute backdrop on the Direct device
 
-`supportsFamily:` answers Common1, Common2, Common3, Mac1, Mac2, Apple2, Apple3,
-Apple6, Apple7, Metal3 and Metal4, and no other family (in the 27 SDK
+`supportsFamily:` answers Common1, Common2, Common3, Mac1, Mac2, Apple1, Apple2,
+Apple3, Apple6, Apple7, Metal3 and Metal4, and no other family (in the 27 SDK
 `MTLGPUFamilyApple1` is 1001, `Apple7` 1007, `Mac1` 2001, `Mac2` 2002,
-`Common1` 3001 and `Metal3` 5001). Apple1 answers NO: W-310 measured VectorKit
-satellite, hybrid and 3D satellite selecting `imageblockSampleLength` passes when
-it answered YES, failing 1,001 of 1,001 command buffers and drawing black; hiding
-only Apple1 fixed the A/B (0 of 193 failed). Direct refuses that descriptor field
-and answers both `supportsTileShaders` and `supportsImageBlocks` NO; tile functions
-work over the implicit imageblock only (`direct/DirectTile.inc`). Passing the field through without the shader contract
-would risk silent corruption. Re-enable Apple1 only after a VectorKit shader
-capture proves every selected pass avoids unsupported explicit imageblock/tile
-features, or Direct implements those features, and a tablet pixel check passes
-with zero failed command buffers. Apple4 and Apple5 also answer NO.
+`Common1` 3001 and `Metal3` 5001). Apple1 was NO until W-571. PencilKit,
+StickerKit and VisionKit take it for framebuffer fetch, which the driver has; told
+NO, PencilKit draws the live stroke with a shader that ignores what was there, and
+earlier strokes vanish until the pen stops (issue #44, `probes/keptstrokes`).
+W-310 had hidden it because VectorKit's satellite, hybrid and 3D passes then name
+an `imageblockSampleLength`, which Direct refused (1,001 of 1,001 command buffers
+failed, 0 of 193 with NO). Those passes work now: 13 fragment functions of
+VectorKit keep a 20-byte record of their own in tile memory. The translator puts
+the record into the channels of the highest colour attachments, which the engine
+adds to the pass without memory and cleared to zero (dm-267, engine test
+`fragment-imageblock`, `probes/imageblockrecord`). A pipeline answers
+`imageblockSampleLength` and `imageblockMemoryLengthForDimensions:` with Metal's
+length rule, measured on an Apple GPU. Tile functions still work over the implicit
+imageblock only (`direct/DirectTile.inc`), so `supportsTileShaders` and
+`supportsImageBlocks` stay NO. Known gap: VectorKit's library names one tile kernel
+with an imageblock of its own, `DaVinci::resetLM`; no fragment function reads its
+word and no capture has shown it.
+
+Who hears another answer with Apple1 (macOS 27, all places of the shared cache that
+ask): PencilKit, StickerKit and VisionKitCore get framebuffer fetch; VectorKit the
+imageblock passes; ImageIO the `_loop` variants of its HDR kernels; Core Animation
+only limits of image formats (its blur asks Apple4); MetalFX's temporal scaler
+becomes the neural one of Apple GPUs (`_MFXTemporalScalingEffectV4` in place of
+`NRS`). That one commits its network's command buffers in a block of
+`addSynchronizationNotification:` (dm-268) and uses the GPU where there is no
+Neural Engine. Frameworks that ask the whole ladder start at the top and already
+heard Apple7. Apple4 and Apple5 also answer NO.
 WebKit asks Mac2 before it creates an ANGLE Metal context, and WebKit's ANGLE
 asks Apple1 and Apple4, or Mac2, for OpenGL ES 3; Chromium's ANGLE (Electron,
 Chrome, Edge) gates ES 3.0 on Apple4 or Mac1 (its Mac-family helper reads Mac1,
@@ -337,8 +354,11 @@ One caller gets another answer: Metal's own table of pixel formats
 Core Animation and MetalKit ask. It derives every format's uses from
 `supportsFamily:`, and without Apple1 it says that the 8-bit sRGB formats and
 RGB9E5 cannot be written by shaders (an MPS assertion ended Chess) and that the
-16-bit packed, extended-range, PVRTC, EAC and ETC2 formats do not exist. For its
-questions alone Apple1 and Apple4 are YES (`direct/DirectFormatTable.inc`); case
+16-bit packed, extended-range, PVRTC, EAC and ETC2 formats do not exist. With
+Apple1 it still takes the resolve of 16-bit normalized formats from Apple4, and
+would know video formats that the driver does not have. So for its questions alone
+Apple4 is YES, and Apple1 is NO where it asks only for formats that are not ours
+(`direct/DirectFormatTable.inc`); case
 dm-260 holds the table against Apple's GPU, and `probes/formatwrites` compares
 the written texels with the CPU's.
 
