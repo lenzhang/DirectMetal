@@ -317,6 +317,16 @@ answers Mac1 too (Metal 27.3 `getSupportedFamilies` puts Mac1 in every Mac2
 profile, and Apple's feature table has Mac2 as a superset of Mac1), so Mac2
 carries WebKit's gates and Mac1 carries Chromium/Electron's ES 3.0 gate.
 
+One caller gets another answer: Metal's own table of pixel formats
+(`MTLPixelFormatGetInfoForDevice`), which MetalPerformanceShaders, Core Image,
+Core Animation and MetalKit ask. It derives every format's uses from
+`supportsFamily:`, and without Apple1 it says that the 8-bit sRGB formats and
+RGB9E5 cannot be written by shaders (an MPS assertion ended Chess) and that the
+16-bit packed, extended-range, PVRTC, EAC and ETC2 formats do not exist. For its
+questions alone Apple1 and Apple4 are YES (`direct/DirectFormatTable.inc`); case
+dm-260 holds the table against Apple's GPU, and `probes/formatwrites` compares
+the written texels with the CPU's.
+
 The set is a device gate, not a feature table. Core Animation reads these
 answers as hardware features (`CA::OGL::new_metal_context` in QuartzCore 27.3
 stores Apple1, 2, 3, 4, 5, 7 and 9 as separate bits and never asks Mac1 or

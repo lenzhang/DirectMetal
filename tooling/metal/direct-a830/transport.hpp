@@ -169,6 +169,7 @@ struct MockDispatch {
         uint32_t type, depth, mips;
         uint64_t flag_address = 0;
         uint32_t slot = 0; // Its descriptor's index in the dispatch's descriptor heap.
+        bool srgb = false; // The texture unit converts: sRGB to linear at a read, linear to sRGB at a store.
     };
     Size local{};
     Size groups{};

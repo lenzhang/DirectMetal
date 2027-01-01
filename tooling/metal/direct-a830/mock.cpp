@@ -1212,7 +1212,8 @@ private:
                     image->data().subspan(pixels - image->address, bytes), width, height, row_bytes,
                     format, pixels, descriptor[3], layers, stride,
                     (descriptor[1] >> 17) & 7, layers, (descriptor[6] >> 28) + 1, flags,
-                    uint32_t((address - heap) / descriptor_bytes)});
+                    uint32_t((address - heap) / descriptor_bytes),
+                    bool(descriptor[4] & A8XX_TEX_MEMOBJ_4_SRGB)});
         }
         return false;
     }

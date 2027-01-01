@@ -41,6 +41,7 @@ static void directRenderLinks(id<MTLRenderPipelineState>, MTLRenderPipelineDescr
 #include "DirectGLDrawable.inc"
 #include "DirectMetal4.inc"
 #include "DirectMetal4Compiler.inc"
+#include "DirectFormatTable.inc"
 #include "DirectDevice.inc"
 #include "DirectScanout.inc"
 
@@ -159,6 +160,7 @@ extern "C" id native_bridge_metal_open_direct(io_service_t service, uint64_t reg
             const char* stats = std::getenv("PIANO_METAL_DIRECT_STATS");
             state->statsEnabled = stats && strcmp(stats, "1") == 0;
             gDirectDeviceState = state.release();
+            directLearnFormatTableCallers(gDirectDeviceState->device);
             directConnectTarget(gDirectDeviceState->device);
             directStatsStart();
             const char* timing = std::getenv("PIANO_DIRECT_GPU_TIMING");

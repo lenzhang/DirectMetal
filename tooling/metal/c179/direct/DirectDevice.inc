@@ -1882,6 +1882,9 @@ static Class directBaseClass(id self)
 - (BOOL)supportsNativeHardwareFP16 { return YES; }
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
+    // Metal's table of pixel formats asks for the two families below that are NO (DirectFormatTable.inc).
+    if (directFormatTableFamily(family) && directFormatTableAsks(__builtin_return_address(0)))
+        return YES;
     // Match the common and early Apple families exposed by the SM8750 driver,
     // except Apple1: W-310 measured VectorKit satellite, hybrid and 3D satellite
     // selecting imageblockSampleLength passes when it answers YES, failing every
