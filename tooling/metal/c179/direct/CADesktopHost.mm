@@ -210,7 +210,8 @@ static std::map<Class, std::string> gKinds;
 static std::set<std::string> gSkip = {"retain", "release", "autorelease", "dealloc", "retainCount", "class", "hash", "isEqual:", "description",
     "debugDescription", "respondsToSelector:", "conformsToProtocol:", "isKindOfClass:", "isMemberOfClass:", "methodSignatureForSelector:",
     "forwardInvocation:", "forwardingTargetForSelector:", "self", "zone", "superclass", "isProxy", "allowsWeakReference", "retainWeakReference",
-    "performSelector:", "init", "copy", "mutableCopy", "copyWithZone:", "_tryRetain", "_isDeallocating"};
+    "performSelector:", "init", "copy", "mutableCopy", "copyWithZone:", "_tryRetain", "_isDeallocating",
+    "supportsFamily:"};   // its answer to Metal's format table depends on the place of the call (DirectFormatTable.inc)
 static SEL aliasOf(SEL s) { return sel_registerName((std::string("census_") + sel_getName(s)).c_str()); }
 // The image that made the call: the first frame outside the forwarding machinery (libobjc, CoreFoundation, this tool).
 static thread_local const char *gCaller = "?";
