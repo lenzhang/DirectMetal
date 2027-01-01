@@ -17,3 +17,9 @@ The draw in between has to blend. On an Apple GPU an opaque draw without a recor
 into the record (hidden surface removal), so no application can rely on it.
 
 Measured on an M5 Pro, macOS 27.2: PASS with 1 and 4 samples, 0 of 14,000,000 pixels wrong.
+
+`maps-on-tablet.sh` is the same question with Maps itself, on the tablet: satellite, hybrid and the globe, three pictures, and the
+number of command buffers the driver failed in Maps.
+
+Measured on this Mac with its own VectorKit (MKMapSnapshotter) and the Direct device over the fake kernel, which runs no shaders:
+satellite, hybrid, both in 3D and the globe use passes with an imageblock sample length of 32, and all command buffers complete.
