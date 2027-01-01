@@ -609,52 +609,60 @@ static NAMDirectVisibleArgument* argument(const Converted& converted)
     return result;
 }
 
-static NAMDirectVisibleSignature* decode(NAMDirectFunction* function)
+// Reads the function's module into m. What `list` ("air.visible", "air.kernel") says of it, or null.
+static const MD* entry(Module& m, NAMDirectFunction* function, const char* list)
 {
     NSData* bytes = function.libraryBytes;
     NSString* name = function.entryName ?: function.name;
     if (!bytes.length || !name.length)
-        return nil;
+        return nullptr;
     const std::string wanted = name.UTF8String;
     // Not in a library, the bytes are one module.
     NSData* bitcode = metallibFunctionBitcode(static_cast<const uint8_t*>(bytes.bytes), bytes.length, wanted.c_str()) ?: bytes;
-    Module m;
     if (!parseModule(static_cast<const uint8_t*>(bitcode.bytes), bitcode.length, m))
-        return nil;
-    auto named = m.named.find("air.visible");
+        return nullptr;
+    auto named = m.named.find(list);
     if (named == m.named.end())
-        return nil;
+        return nullptr;
     for (uint64_t id : named->second) {
         if (id >= m.metadata.size() || m.metadata[size_t(id)].kind != 1)
             continue;
-        const MD& visible = m.metadata[size_t(id)];
-        const MD* symbol = operand(m, visible, 0);
+        const MD& node = m.metadata[size_t(id)];
+        const MD* symbol = operand(m, node, 0);
         if (!symbol || symbol->kind != 2 || symbol->value >= m.values.size())
             continue;
         const Value& global = m.values[size_t(symbol->value)];
         if (global.kind != 1 || global.offset > m.strtab.size() || global.length > m.strtab.size() - global.offset ||
             m.strtab.compare(size_t(global.offset), size_t(global.length), wanted) != 0 || global.length != wanted.size())
             continue;
-        for (size_t i = 1; i < visible.ops.size(); ++i) {
-            const MD* info = operand(m, visible, i);
-            if (!info || text(m, *info, 0) != "air.stitching_info")
-                continue;
-            auto* signature = [NAMDirectVisibleSignature new];
+        return &node;
+    }
+    return nullptr;
+}
+
+static NAMDirectVisibleSignature* decode(NAMDirectFunction* function)
+{
+    Module m;
+    const MD* visible = entry(m, function, "air.visible");
+    for (size_t i = 1; visible && i < visible->ops.size(); ++i) {
+        const MD* info = operand(m, *visible, i);
+        if (!info || text(m, *info, 0) != "air.stitching_info")
+            continue;
+        auto* signature = [NAMDirectVisibleSignature new];
+        Converted type;
+        signature->returnType = typeOf(m, operand(m, *info, 1), type) ? description(type) : nil;
+        NSMutableArray* arguments = [NSMutableArray array];
+        for (size_t a = 2; a < info->ops.size(); ++a) {
+            const MD* node = operand(m, *info, a);
             Converted type;
-            signature->returnType = typeOf(m, operand(m, *info, 1), type) ? description(type) : nil;
-            NSMutableArray* arguments = [NSMutableArray array];
-            for (size_t a = 2; a < info->ops.size(); ++a) {
-                const MD* node = operand(m, *info, a);
-                Converted type;
-                if (!node || text(m, *node, 0) != "air.stitching_argument" || !typeOf(m, operand(m, *node, 1), type))
-                    return nil;
-                auto* result = argument(type);
-                result->argumentName = [NSString stringWithUTF8String:text(m, *node, 2).c_str()] ?: @"";
-                [arguments addObject:result];
-            }
-            signature->arguments = arguments;
-            return signature;
+            if (!node || text(m, *node, 0) != "air.stitching_argument" || !typeOf(m, operand(m, *node, 1), type))
+                return nil;
+            auto* result = argument(type);
+            result->argumentName = [NSString stringWithUTF8String:text(m, *node, 2).c_str()] ?: @"";
+            [arguments addObject:result];
         }
+        signature->arguments = arguments;
+        return signature;
     }
     return nil;
 }

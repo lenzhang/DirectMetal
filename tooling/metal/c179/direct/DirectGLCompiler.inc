@@ -63,6 +63,11 @@ using LLVMDiagnosticHandler = void (*)(void*, void*);
     X(llvm, void, LLVMDisposePassManager, (void*))                                                                   \
     X(llvm, void, LLVMAddScalarReplAggregatesPass, (void*))                                                          \
     X(llvm, void, LLVMAddFunctionInliningPass, (void*))                                                              \
+    X(llvm, void, LLVMAddAlwaysInlinerPass, (void*))                                                                 \
+    X(llvm, unsigned, LLVMGetEnumAttributeKindForName, (const char*, size_t))                                        \
+    X(llvm, void*, LLVMCreateEnumAttribute, (void*, unsigned, uint64_t))                                             \
+    X(llvm, void, LLVMAddAttributeAtIndex, (void*, unsigned, void*))                                                 \
+    X(llvm, void, LLVMRemoveEnumAttributeAtIndex, (void*, unsigned, unsigned))                                       \
     X(llvm, void, LLVMAddInstructionCombiningPass, (void*))                                                          \
     X(llvm, unsigned, LLVMRunPassManager, (void*, void*))                                                            \
     X(llvm, void, LLVMContextSetDiagnosticHandler, (void*, LLVMDiagnosticHandler, void*))                              \

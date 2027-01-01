@@ -19,6 +19,7 @@ namespace {
 #include "DirectStitch.inc"
 #include "DirectReflection.inc"
 #include "DirectVisibleReflection.inc"
+#include "DirectOpenCL.inc"
 #include "DirectRayTracing.inc"
 #include "DirectCounters.inc"
 #include "DirectCommands.inc"

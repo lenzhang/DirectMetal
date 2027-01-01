@@ -161,7 +161,7 @@ xcrun clang++ "${flags[@]}" -I "$out" -I "$here" -fobjc-arc "$here/DirectBundleH
     "$direct/tex/DirectTextureDescriptors.cpp" "$library" \
     -framework Foundation -framework Metal -framework IOSurface -framework MetalPerformanceShaders \
     -framework MetalPerformanceShadersGraph -framework QuartzCore -framework CoreImage -framework CoreGraphics -framework IOKit \
-    -Wno-deprecated-declarations -framework OpenGL -Wl,-headerpad_max_install_names -o "$out/direct-bundle-host"
+    -Wno-deprecated-declarations -framework OpenGL -framework OpenCL -Wl,-headerpad_max_install_names -o "$out/direct-bundle-host"
 # dm-05 builds its compute preamble with the library's render::append_stream_registers (the bundle's own copy).
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/direct-bundle-host"
 codesign --force --sign - --timestamp=none "$out/direct-bundle-host"

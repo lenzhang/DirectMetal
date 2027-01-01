@@ -10,10 +10,11 @@
 namespace piano::a830 {
 static void archived(const DirectShaderArchiveAccess& archive)
 {
-    if (archive.contains && !archive.contains(DirectShaderKey{}))
+    if (archive.find && !archive.find(DirectShaderKey{}))
         throw std::runtime_error("Direct binary archive miss");
+    static char shader; // never looked into
     if (archive.recorded)
-        *archive.recorded = DirectShaderKey{};
+        *archive.recorded = {{}, {std::shared_ptr<void>(), reinterpret_cast<const DirectCachedShader*>(&shader)}};
 }
 ComputePipelineInfo Engine::linked_air_info(std::span<const std::byte>, std::string_view, std::span<const FunctionConstant>,
     std::span<const LinkedAirFunction>, uint32_t, const DirectShaderArchiveAccess& archive, const DirectShaderKeySeedSlot*) const
@@ -34,6 +35,7 @@ bool render::looks_up_textures(const piano_render_pipeline*, unsigned) { return 
 } // namespace piano::a830
 extern "C" void piano_render_pipeline_defaults(piano_render_pipeline_desc* desc) { *desc = {}; }
 extern "C" void piano_render_pipeline_destroy(piano_render_pipeline*) {}
+extern "C" void piano_target_connect(piano_target_transport, void*) {}
 
 // ---- counting: every answer of the AIR reader arrives as one JSON text
 
