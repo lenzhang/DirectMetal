@@ -212,7 +212,7 @@ a variant (`newFunctionWithPluginData:bitcodeType:` 2). The variant is the syste
 kernel's AIR, puts three buffers of the renderer before the program's own and returns where each argument went; the compute
 pipeline's reflection answers that as `pluginReturnData`. An OpenCL kernel calls a function for every built-in, so all of them
 are inlined before the AIR reader sees it. `DirectOpenCL.inc` and the files of the OpenGL path hold this.
-`dm-260-opencl` runs the system's OpenCL on the Direct device and compares the description of 36 arguments with Apple's driver.
+`dm-261-opencl` runs the system's OpenCL on the Direct device and compares the description of 36 arguments with Apple's driver.
 
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For

@@ -10,7 +10,7 @@
 #define CL_SILENCE_DEPRECATION 1
 #import <OpenCL/opencl.h>
 
-namespace dm260Fixture {
+namespace dm261Fixture {
 
 NSString* const kinds =
     @"typedef struct { float a; int b; float4 c; } Item;\n"
@@ -50,9 +50,9 @@ NSArray<NSString*>* describe(id<MTLDevice> device, NSString* kernel)
     NSError* error = nil;
     id<MTLLibrary> built = library(device, kinds, &error);
     if (!built)
-        throw std::runtime_error(std::string("dm260 OpenCL source: ") + error.localizedDescription.UTF8String);
+        throw std::runtime_error(std::string("dm261 OpenCL source: ") + error.localizedDescription.UTF8String);
     id function = [built newFunctionWithName:[@"__entry_" stringByAppendingString:kernel]];
-    require(function, "dm260 no function for a kernel");
+    require(function, "dm261 no function for a kernel");
     const SEL ask = sel_registerName("reflectionWithOptions:");
     id reflection = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(function, ask, 3);
     auto* lines = [NSMutableArray<NSString*> array];
@@ -77,27 +77,27 @@ NSArray<NSString*>* describe(id<MTLDevice> device, NSString* kernel)
 void sameArguments(id<MTLDevice> device)
 {
     id<MTLDevice> apple = MTLCreateSystemDefaultDevice();
-    require(apple && apple != device, "dm260 needs Apple's driver beside the Direct device");
+    require(apple && apple != device, "dm261 needs Apple's driver beside the Direct device");
     unsigned compared = 0, different = 0;
     for (NSString* kernel in @[@"buffers", @"images"]) {
         NSArray<NSString*>* want = describe(apple, kernel);
         NSArray<NSString*>* have = describe(device, kernel);
-        require(want.count > 10 && have.count == want.count, "dm260 the kernels differ in their number of arguments");
+        require(want.count > 10 && have.count == want.count, "dm261 the kernels differ in their number of arguments");
         for (NSUInteger i = 0; i < want.count; ++i, ++compared) {
             if (![want[i] isEqual:have[i]]) {
                 ++different;
-                printf("dm260 argument differs\n  Apple  %s\n  Direct %s\n", want[i].UTF8String, have[i].UTF8String);
+                printf("dm261 argument differs\n  Apple  %s\n  Direct %s\n", want[i].UTF8String, have[i].UTF8String);
             }
         }
     }
-    printf("dm260 arguments: %u compared with Apple's driver, %u different\n", compared, different);
-    require(!different, "dm260 an argument is not described as Apple's driver describes it");
+    printf("dm261 arguments: %u compared with Apple's driver, %u different\n", compared, different);
+    require(!different, "dm261 an argument is not described as Apple's driver describes it");
 }
 
 void ok(cl_int status, const std::string& what)
 {
     if (status)
-        throw std::runtime_error("dm260 " + what + ": OpenCL status " + std::to_string(status));
+        throw std::runtime_error("dm261 " + what + ": OpenCL status " + std::to_string(status));
 }
 
 std::string buildLog(cl_program program, cl_device_id device)
@@ -113,7 +113,7 @@ void run(id<MTLDevice> device)
 {
     auto handDevice = symbol<decltype(&::piano_phase3_host_gl_device)>("piano_phase3_host_gl_device");
     auto handed = symbol<decltype(&::piano_phase3_host_gl_device_handed)>("piano_phase3_host_gl_device_handed");
-    require(handDevice && handed, "dm260 the host transport lacks the GL device hand-off");
+    require(handDevice && handed, "dm261 the host transport lacks the GL device hand-off");
     handDevice((__bridge void*)device);
     setenv("GLR_OVERRIDE_MTL_INDEX", "0", 1);
 
@@ -122,7 +122,7 @@ void run(id<MTLDevice> device)
     cl_int status = 0;
     ok(clGetPlatformIDs(1, &platform, nullptr), "platform");
     ok(clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 1, &gpu, nullptr), "device");
-    require(handed() > 0, "dm260 OpenCL did not take the Direct device");
+    require(handed() > 0, "dm261 OpenCL did not take the Direct device");
     cl_context context = clCreateContext(nullptr, 1, &gpu, nullptr, nullptr, &status);
     ok(status, "context");
     cl_command_queue queue = clCreateCommandQueue(context, gpu, 0, &status);
@@ -183,7 +183,7 @@ void run(id<MTLDevice> device)
             if (binary) {
                 size_t size = 0;
                 ok(clGetProgramInfo(first, CL_PROGRAM_BINARY_SIZES, sizeof size, &size, nullptr), what + " binary size");
-                require(size > 0, "dm260 a program has no binary");
+                require(size > 0, "dm261 a program has no binary");
                 std::vector<unsigned char> bytes(size);
                 unsigned char* into = bytes.data();
                 ok(clGetProgramInfo(first, CL_PROGRAM_BINARIES, sizeof into, &into, nullptr), what + " binary");
@@ -206,7 +206,7 @@ void run(id<MTLDevice> device)
             ok(clEnqueueNDRangeKernel(queue, kernel, 1, nullptr, &global, &local, 0, nullptr, nullptr), what + " run");
             ok(clFinish(queue), what + " finish");
             const auto after = readStats();
-            require(after.dispatches > before.dispatches, "dm260 a kernel did not reach the Direct device as a dispatch");
+            require(after.dispatches > before.dispatches, "dm261 a kernel did not reach the Direct device as a dispatch");
             ++ran;
             clReleaseKernel(kernel);
             if (program != first)
@@ -214,7 +214,7 @@ void run(id<MTLDevice> device)
         }
         clReleaseProgram(first);
     }
-    printf("dm260 OpenCL: %u kernels built and dispatched by Apple's OpenCL on the Direct device, %u dispatches\n", ran,
+    printf("dm261 OpenCL: %u kernels built and dispatched by Apple's OpenCL on the Direct device, %u dispatches\n", ran,
            readStats().dispatches - start.dispatches);
 
     const char* wrong = "kernel void wrong(global int* out) { out[0] = no_such_thing; }";
@@ -222,9 +222,9 @@ void run(id<MTLDevice> device)
     ok(status, "source");
     status = clBuildProgram(program, 1, &gpu, "", nullptr, nullptr);
     const std::string log = buildLog(program, gpu);
-    printf("dm260 wrong program: status %d, log: %s\n", status, log.c_str());
+    printf("dm261 wrong program: status %d, log: %s\n", status, log.c_str());
     require(status == CL_BUILD_PROGRAM_FAILURE && log.find("no_such_thing") != std::string::npos,
-            "dm260 a wrong program did not get the compiler's message");
+            "dm261 a wrong program did not get the compiler's message");
     clReleaseProgram(program);
     for (cl_mem object : {in, out, source, target})
         clReleaseMemObject(object);
@@ -232,11 +232,11 @@ void run(id<MTLDevice> device)
     clReleaseContext(context);
 }
 
-} // namespace dm260Fixture
+} // namespace dm261Fixture
 
-static void dm260(id<MTLDevice> device, char** argv)
+static void dm261(id<MTLDevice> device, char** argv)
 {
     (void)argv;
-    dm260Fixture::sameArguments(device);
-    dm260Fixture::run(device);
+    dm261Fixture::sameArguments(device);
+    dm261Fixture::run(device);
 }
