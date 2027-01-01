@@ -204,6 +204,11 @@ patches=(
   # What Apple's OpenGL renderer generates: a discard in a module without a Metal language version, and byte buffers with
   # the element size of what they are read by.
   "$here/air/0092-translator-opengl-discard-and-byte-buffers.patch"
+  # A shader's own samplers in constant tables, copies and choices, and pointers that walk a table whose rows hold
+  # pointers (UniXNU issue #38). All of it was refused: no golden cell moves.
+  "$here/air/0093-translator-constexpr-samplers-in-tables.patch"
+  # 0090's own unit test did not compile, and with it no unit test of the crate. Test code only.
+  "$here/air/0094-translator-Test-compact-resident-table-runs-the-module.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
@@ -286,7 +291,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1966 searches resident pointer tables by a compact loop without unread ExecutionStatus atomics (0090).
   # 1967 places multi-region emulated object slots at base + WorkgroupId over ceil(threads / L) (0091).
   # 1968 translates the OpenGL renderer's discards and byte buffers (0092: two refusals become translations).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1968;/' \
+  # 1969 translates samplers in constant tables and pointers that walk tables of pointers (0093: refusals become translations).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1969;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

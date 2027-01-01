@@ -10,6 +10,8 @@ What `../../air/0083-*.patch` must do. `../../air/slim-system/UPSTREAM.md` says 
 | `products.metal`, `products.rs` | The tensor calls of the 26.2, 27.0 and 27.3 deployment targets give the same product |
 | `constants.metal`, `constants.rs` | File-scope constants worked out from function constants, set and unset |
 | `waits.metal`, `waits.rs` | An atomic wait ends once the value has changed |
+| `samplers.metal`, `samplers.rs` | A shader's own samplers in constant tables, in the function's own lists and under conditions, and pointers that walk a table whose rows hold a sampler or an address (0093) |
+| `samplers.mm`, `samplers.expected` | The same functions and four fragment functions on a GPU |
 | `compare.metal`, `kernels.metal`, `machine.c` | Depth comparison in a kernel and in an argument buffer, atomic functions of textures, and derivatives in a kernel, down to the machine code |
 | `stencil.metal` | A fragment function that writes stencil, for the whole compiler (`tools/run-corpus.py`) |
 | `half3.c` | A control: a word read from a vector of three halves, and the half after it, through Mesa's `nir_opt_deref` |

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0093.
+# Piano modification: the unit test 0090 added calls the interpreter as it is declared. The crate's test target did not
+# compile since. Test code only.
+diff --git a/crates/metal2vulkan/src/tests/engine_dynamic_roots.rs b/crates/metal2vulkan/src/tests/engine_dynamic_roots.rs
+--- a/crates/metal2vulkan/src/tests/engine_dynamic_roots.rs
++++ b/crates/metal2vulkan/src/tests/engine_dynamic_roots.rs
+@@ -1237,7 +1237,7 @@ fn compact_resident_table_resolves_without_execution_status_atomics() {
+     };
+     let a = compile(&bc, "compact_three", &p).expect("compile compact_three");
+     link_and_validate(&a, &p).expect("validate compact_three");
+-    let (plan, _) = typed_module(&bc, "compact_three", &p).expect("typed_module");
++    let (plan, module) = typed_module(&bc, "compact_three", &p).expect("typed_module");
+     assert!(!plan.facts.contains(&RuntimeFact::ExecutionStatus));
+     assert!(
+         !plan
+@@ -1282,14 +1282,13 @@ fn compact_resident_table_resolves_without_execution_status_atomics() {
+         ];
+         all.extend(buffers);
+         let out = run(
+-            &a.module.words,
+-            "compact_three",
++            &module,
++            &Config::default(),
+             Resources {
+-                push_constants: push,
++                push,
+                 buffers: all,
+                 ..Resources::default()
+             },
+-            Config::default(),
+         )
+         .expect("run compact_three");
+         let got: Vec<u32> = out.buffers[1]

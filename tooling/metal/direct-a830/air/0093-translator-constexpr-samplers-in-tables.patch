@@ -1,0 +1,1688 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0092.
+# Piano modification: refusals of what shaders do with their own samplers and tables become translations (UniXNU issue
+# #38, "ConstantGlobalEscaping": the app's pipeline was refused and it stopped).
+#  - A constexpr sampler that a constant holds (`constant sampler modes[] = {...}`, or a member of a table's rows) is its
+#    handle index there (memory/plan.rs), and a load of it yields a handle (lower/access/blob.rs), sampled as any other
+#    handle of several candidates is. A word that is no sampler's, as a wrong index reads, samples through none.
+#  - A merge of stated samplers (`switch`, a loop) takes each one's index on its edge, and a list of the function's own
+#    takes it as its value; a program-scope `constexpr sampler` chosen by address becomes the function's own object.
+#  - A pointer copied as an eight-byte integer, as Metal's compiler copies a row of one pointer, is copied as a pointer.
+#  - A pointer that walks a table, or is one of several rows, keeps the distance of its places (provenance.rs, `Grid`), so
+#    that a number beside a held pointer is not taken for the pointer's bytes.
+# The interpreter's model of a combined image sampler is test code: tests/slim-system/samplers.rs uses it.
+diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
+--- a/crates/metal2vulkan/src/lower/access/blob.rs
++++ b/crates/metal2vulkan/src/lower/access/blob.rs
+@@ -12,7 +12,9 @@
+ //! A constant may hold pointers into others (a table of tables): each held pointer is the blob
+ //! offset of the byte it names, null is 0, and no constant then lies at 0 (`memory::plan`). A load
+ //! of one reads that word ([`LoadPointer`]): the offset itself when every pointer the load may read
+-//! is in the blob, else a static fat pointer, whose root is the blob's unless the word is 0.
++//! is in the blob, else a static fat pointer, whose root is the blob's unless the word is 0. A
++//! constexpr sampler a constant holds (a table of samplers) is its handle index there, which a load
++//! of it yields ([`held_handle`]); any word that is no candidate's takes the null arm of its use.
+ //!
+ //! The blob is constant: a store through a blob pointer is refused, as is a root set that mixes
+ //! the blob with a wide pointer (not implemented).
+@@ -26,9 +28,10 @@ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+ use crate::memory::blob::BlobUse;
+ use crate::memory::contain::{self, Check};
++use crate::memory::handles::{self, Candidate};
+ use crate::memory::leaf::{self, k32, Leaf, Path, WordOps};
+ use crate::memory::plan::{ConstGlobalForm, MemoryPlan};
+-use crate::memory::provenance::{Repr, Root, RootSetId};
++use crate::memory::provenance::{HandleClass, Repr, Root, RootSetId};
+ use crate::memory::views;
+ use crate::spirv::builder::FunctionBuilder;
+ use crate::spirv::error::BResult;
+@@ -216,6 +219,57 @@ pub fn blob_ptr(cx: &SelectCx<'_>, v: Value) -> Result<LocalPtr, Error> {
+     }
+ }
+ 
++/// The handle index of the constexpr sampler, or the null handle, that pointer constant `v` is;
++/// `None` for any other value.
++pub(super) fn constant_handle(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
++    let Value::Const(c) = v else {
++        return None;
++    };
++    match cx.entry.module.consts().get(c).map(|k| &k.value)? {
++        Const::Null | Const::Undef | Const::Poison => Some(handles::NULL_HANDLE),
++        Const::GlobalAddr(g) => handles::constexpr_candidate(cx.entry, *g).map(Candidate::handle),
++        _ => None,
++    }
++}
++
++/// The load of a sampler a constant holds, when `inst` is one: its candidates are static, and its
++/// address leads only to blob globals, or is null.
++pub fn held_handle(
++    cx: &mut SelectCx<'_>,
++    at: InstId,
++    inst: &Inst,
++) -> Result<Option<BlobStrategy>, Error> {
++    let InstKind::Load {
++        ptr,
++        align,
++        volatile: false,
++        atomic: None,
++        ..
++    } = &inst.kind
++    else {
++        return Ok(None);
++    };
++    let Some(Repr::Handle {
++        class: HandleClass::Sampler,
++        cands,
++    }) = cx.memory.repr(Value::Inst(at))
++    else {
++        return Ok(None);
++    };
++    let fixed = cx.memory.roots(cands).iter().all(|r| match r {
++        Root::Null => true,
++        Root::Global(g) => handles::constexpr_candidate(cx.entry, *g).is_some(),
++        _ => false,
++    });
++    if !fixed || !leads_to_blob(cx, *ptr)? {
++        return Ok(None);
++    }
++    Ok(Some(BlobStrategy::LoadPointer(LoadPointer {
++        from: held_word(cx, *ptr, *align)?,
++        fat: false,
++    })))
++}
++
+ /// The word of a held pointer.
+ const WORD: Leaf = Leaf {
+     form: Form {
+@@ -237,18 +291,32 @@ fn load_pointer(
+     ptr: Value,
+     align: Option<crate::air::ir::Align>,
+ ) -> Result<Option<BlobStrategy>, Error> {
+-    let held = |cx: &SelectCx<'_>, v: Value| -> Result<bool, Error> {
+-        if is_blob(cx, v)? {
+-            return Ok(true);
+-        }
+-        Ok(mixed(cx, v)? && super::statics(cx, v).is_ok_and(|s| s.targets.is_empty()))
+-    };
+     // A load of null alone keeps its fat pointer.
+     let null = matches!(cx.memory.repr(at), Some(Repr::BufPtr { roots, wide: false })
+         if cx.memory.roots(roots) == [Root::Null]);
+-    if !(null || held(cx, at)?) || !held(cx, ptr)? {
++    if !(null || leads_to_blob(cx, at)?) || !leads_to_blob(cx, ptr)? {
+         return Ok(None);
+     }
++    Ok(Some(BlobStrategy::LoadPointer(LoadPointer {
++        from: held_word(cx, ptr, align)?,
++        fat: !is_blob(cx, at)?,
++    })))
++}
++
++/// Whether pointer `v` leads to blob globals and to nothing else but null.
++fn leads_to_blob(cx: &SelectCx<'_>, v: Value) -> Result<bool, Error> {
++    if is_blob(cx, v)? {
++        return Ok(true);
++    }
++    Ok(mixed(cx, v)? && super::statics(cx, v).is_ok_and(|s| s.targets.is_empty()))
++}
++
++/// The read of the held pointer's word at `ptr`, which leads to the blob.
++fn held_word(
++    cx: &mut SelectCx<'_>,
++    ptr: Value,
++    align: Option<crate::air::ir::Align>,
++) -> Result<HeldAt, Error> {
+     let leaf = Leaf {
+         path: if align.map_or(1, |a| a.bytes()) >= 4 {
+             Path::Aligned
+@@ -259,7 +327,7 @@ fn load_pointer(
+     };
+     use_blob(cx)?;
+     let check = contain::encoding(cx.profile);
+-    let from = if is_blob(cx, ptr)? {
++    Ok(if is_blob(cx, ptr)? {
+         HeldAt::Blob(BlobLoad {
+             ptr: blob_ptr(cx, ptr)?,
+             leaf,
+@@ -275,11 +343,7 @@ fn load_pointer(
+             true,
+             Some(check),
+         )?))
+-    };
+-    Ok(Some(BlobStrategy::LoadPointer(LoadPointer {
+-        from,
+-        fat: !is_blob(cx, at)?,
+-    })))
++    })
+ }
+ 
+ /// A leaf load of AIR type `ty` with alignment `align` through blob pointer `ptr`.
+diff --git a/crates/metal2vulkan/src/lower/access/cell.rs b/crates/metal2vulkan/src/lower/access/cell.rs
+--- a/crates/metal2vulkan/src/lower/access/cell.rs
++++ b/crates/metal2vulkan/src/lower/access/cell.rs
+@@ -30,8 +30,9 @@
+ //! an encoding other than the one it writes is refused.
+ //!
+ //! Not implemented (`Unsupported{Lowering(Access), NotImplemented}`): a heap texture handle, a
+-//! constant pointer other than null, a threadgroup global's address, or a blob-form constant
+-//! global's address, a store whose slot group's loads read two encodings, and atomic cell accesses.
++//! constant pointer other than null, a constexpr sampler, a threadgroup global's address, or a
++//! blob-form constant global's address, a store whose slot group's loads read two encodings, and
++//! atomic cell accesses.
+ 
+ use std::collections::BTreeMap;
+ 
+@@ -66,8 +67,8 @@ pub enum Encoding {
+ pub enum CellValue {
+     /// A pointer value, in its lowered representation.
+     Value(ValueId),
+-    /// A threadgroup global's address (its arena offset) or a blob-form constant global's (its
+-    /// blob offset).
++    /// A threadgroup global's address (its arena offset), a blob-form constant global's (its blob
++    /// offset), or a constexpr sampler (its handle index).
+     Offset(u32),
+     /// A pointer into the constant blob stored where static fat pointers read it:
+     /// `(BLOB_ROOT, offset)`.
+@@ -250,12 +251,17 @@ fn slot(
+ }
+ 
+ /// A constant pointer stored into a cell: the null or an undefined pointer (zeros, whatever the
+-/// slot's encoding), a threadgroup global's address, or a blob-form constant global's address.
++/// slot's encoding), a constexpr sampler (its handle index), a threadgroup global's address, or a
++/// blob-form constant global's address.
+ fn constant(cx: &SelectCx<'_>, v: Value) -> Result<(Encoding, CellValue), Error> {
+     let Value::Const(c) = v else {
+         return Err(cx.invariant("a cell constant that is not a constant"));
+     };
+-    match cx.entry.module.consts().get(c).map(|k| &k.value) {
++    let value = cx.entry.module.consts().get(c).map(|k| &k.value);
++    if let (Some(Const::GlobalAddr(_)), Some(handle)) = (value, blob::constant_handle(cx, v)) {
++        return Ok((Encoding::Word, CellValue::Offset(handle)));
++    }
++    match value {
+         Some(Const::Null | Const::Undef | Const::Poison) => Ok((Encoding::Pair, CellValue::Zero)),
+         _ if local::home_of(cx, v) == Some(Home::Arena(Arena::Threadgroup)) => {
+             match local::local_ptr(cx, v, Home::Arena(Arena::Threadgroup))? {
+diff --git a/crates/metal2vulkan/src/lower/access/handle.rs b/crates/metal2vulkan/src/lower/access/handle.rs
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -367,9 +367,9 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>,
+         return Ok(None);
+     };
+     handle_domain(cx, v, class)?;
+-    // A phi's incoming constant would need a pointer constant's materialization, which the
+-    // emitter's operands do not provide.
+-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
++    // A phi's incoming sampler or null is its index, which the copy on its edge places
++    // (`pointer::phi_incoming`); no other constant is a handle.
++    if super::phis::incoming(cx, v)?.is_some_and(|i| i.no_handle) {
+         return Err(refuse());
+     }
+     Ok(Some(DemoteTy::HandleIndex))
+diff --git a/crates/metal2vulkan/src/lower/access/mod.rs b/crates/metal2vulkan/src/lower/access/mod.rs
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -720,8 +720,8 @@ pub struct AccessPlan {
+     pub argument_table: bool,
+     /// The constant blob the function reads ([`blob`]): the artifact carries its bytes.
+     pub blob: Option<crate::memory::blob::BlobUse>,
+-    /// The blob offset of each constant a pointer phi takes ([`phis`]).
+-    pub blob_incoming: BTreeMap<ValueId, u32>,
++    /// The blob offset or handle index of each constant a pointer phi takes ([`phis`]).
++    pub incoming_words: BTreeMap<ValueId, u32>,
+     /// Wide pointers and the slots they reach ([`dynamic`]).
+     pub dynamic: dynamic::DynamicPlan,
+     /// A store or atomic passes through a wide pointer. This is plan-wide, not a property of the
+@@ -2196,6 +2196,9 @@ pub fn select(
+     if let Some(s) = cell::select(cx, at, inst)? {
+         return Ok(AccessStrategy::Cell(s));
+     }
++    if let Some(s) = blob::held_handle(cx, at, inst)? {
++        return Ok(AccessStrategy::Blob(s));
++    }
+     if let Some(s) = handle::select(cx, at, inst, m)? {
+         return Ok(AccessStrategy::Handle(s));
+     }
+diff --git a/crates/metal2vulkan/src/lower/access/phis.rs b/crates/metal2vulkan/src/lower/access/phis.rs
+--- a/crates/metal2vulkan/src/lower/access/phis.rs
++++ b/crates/metal2vulkan/src/lower/access/phis.rs
+@@ -3,14 +3,14 @@
+ //! A pointer phi's lowered representation refuses some incoming values, and each family that owns
+ //! a representation asks about its own: a static fat pointer refuses a constant other than null
+ //! and a blob pointer (`access::lowered_pointer`), a wide pointer anything neither null nor wide
+-//! (`dynamic::lowered_pointer`), and a handle, an arena or typed-object offset, and a blob offset
+-//! any constant (`handle`, `local`, `blob`). Every read of the phi's representation (each
+-//! operand, each block-crossing use) asked again, a walk of the incoming values per read, which
+-//! was quadratic in a function whose many uses read a phi of many incoming values. Each answer is a
+-//! function of the body, the memory plan, and the root sets selection read before any instruction
+-//! (`root_sets`), so [`plan`] reads every pointer phi's incoming values once, before any
+-//! instruction is selected: one work unit per phi and per incoming value, the table charged while
+-//! selection runs.
++//! (`dynamic::lowered_pointer`), a handle a constant that is neither null nor a constexpr sampler
++//! (`handle::lowered_pointer`), and an arena or typed-object offset any constant (`local`). Every
++//! read of the phi's representation (each operand, each block-crossing use) asked again, a walk of
++//! the incoming values per read, which was quadratic in a function whose many uses read a phi of
++//! many incoming values. Each answer is a function of the body, the memory plan, and the root sets
++//! selection read before any instruction (`root_sets`), so [`plan`] reads every pointer phi's
++//! incoming values once, before any instruction is selected: one work unit per phi and per incoming
++//! value, the table charged while selection runs.
+ 
+ use std::collections::BTreeMap;
+ 
+@@ -26,9 +26,10 @@ use super::{blob, dynamic, pointer};
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct PhiFacts {
+     phis: BTreeMap<InstId, Incoming>,
+-    /// The blob offset of every constant incoming value that names a byte of the constant blob,
+-    /// which the copy on its edge places in the phi's representation (`pointer::phi_incoming`).
+-    pub(in crate::lower) blob: BTreeMap<ValueId, u32>,
++    /// The word of every constant incoming value that names a byte of the constant blob (its
++    /// offset) or a constexpr sampler (its handle index), which the copy on its edge places in the
++    /// phi's representation (`pointer::phi_incoming`).
++    pub(in crate::lower) words: BTreeMap<ValueId, u32>,
+     /// The ledger bytes the table holds.
+     charged: usize,
+ }
+@@ -38,6 +39,8 @@ pub struct PhiFacts {
+ pub(super) struct Incoming {
+     /// Some incoming value is a constant.
+     pub(super) constant: bool,
++    /// Some incoming value is a constant that is no handle (neither null nor a constexpr sampler).
++    pub(super) no_handle: bool,
+     /// The first incoming value, in order, that a static fat pointer refuses (a constant other
+     /// than null or an address in the blob), or whose root set selection did not read.
+     pub(super) fat: Fat,
+@@ -88,6 +91,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+         }
+         m.tick(1)?;
+         let mut constant = false;
++        let mut no_handle = false;
+         let mut fat = None;
+         let mut not_wide = false;
+         for (x, _) in incoming.iter() {
+@@ -95,6 +99,8 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             let is_const = matches!(x, Value::Const(_));
+             let null = pointer::null_constant(cx, *x);
+             constant |= is_const;
++            let handle = blob::constant_handle(cx, *x);
++            no_handle |= is_const && handle.is_none();
+             not_wide |= !null && (is_const || !dynamic::is_wide(cx, *x));
+             let in_blob = blob::is_blob(cx, *x);
+             if fat.is_none() {
+@@ -104,14 +110,19 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+                     Err(_) => fat = Some(Fat::Unread),
+                 }
+             }
+-            if let (true, Ok(true)) = (is_const, in_blob) {
+-                if let (LocalPtr::Offset(o), Some(v)) = (blob::blob_ptr(cx, *x)?, cx.values.id(*x))
+-                {
+-                    let bytes = tree_bytes(1, std::mem::size_of::<(ValueId, u32)>());
+-                    m.charge(bytes)?;
+-                    facts.charged = facts.charged.saturating_add(bytes);
+-                    facts.blob.insert(v, o);
+-                }
++            let word = match in_blob {
++                Ok(true) if is_const => match blob::blob_ptr(cx, *x)? {
++                    LocalPtr::Offset(o) => Some(o),
++                    LocalPtr::Value(_) => None,
++                },
++                // The null constant is zero in whatever form the phi has.
++                _ => handle.filter(|_| !null),
++            };
++            if let (Some(word), Some(v)) = (word, cx.values.id(*x)) {
++                let bytes = tree_bytes(1, std::mem::size_of::<(ValueId, u32)>());
++                m.charge(bytes)?;
++                facts.charged = facts.charged.saturating_add(bytes);
++                facts.words.insert(v, word);
+             }
+         }
+         let bytes = tree_bytes(1, entry);
+@@ -121,6 +132,7 @@ fn fill(cx: &SelectCx<'_>, facts: &mut PhiFacts, m: &mut Meter) -> Result<(), Er
+             id,
+             Incoming {
+                 constant,
++                no_handle,
+                 fat: fat.unwrap_or(Fat::Plain),
+                 not_wide,
+             },
+diff --git a/crates/metal2vulkan/src/lower/access/pointer.rs b/crates/metal2vulkan/src/lower/access/pointer.rs
+--- a/crates/metal2vulkan/src/lower/access/pointer.rs
++++ b/crates/metal2vulkan/src/lower/access/pointer.rs
+@@ -65,6 +65,7 @@ use crate::lower::arith::wide::{self, Pair};
+ use crate::lower::arith::{Form, Held};
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
++use crate::memory::handles::NULL_HANDLE;
+ use crate::memory::leaf::{k32, Leaf, Path};
+ use crate::memory::provenance::{HandleClass, OffsetRange, Repr};
+ use crate::memory::roots::k64;
+@@ -632,8 +633,9 @@ pub fn null_operand(
+ }
+ 
+ /// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
+-/// pointer constant in the phi's representation, an address in the constant blob as its offset or,
+-/// for a fat pointer phi, under the blob's root, else `src`'s value.
++/// pointer constant in the phi's representation, a constexpr sampler as its handle index, an
++/// address in the constant blob as its offset or, for a fat pointer phi, under the blob's root,
++/// else `src`'s value.
+ pub fn phi_incoming(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+@@ -652,11 +654,14 @@ pub fn phi_incoming(
+             if let Some(x) = null_value(fb, ty)? {
+                 return Ok(x);
+             }
++            if *ty == DemoteTy::HandleIndex {
++                return k32(fb, NULL_HANDLE);
++            }
+         }
+     }
+     // A pointer into the constant blob is its offset; a fat pointer phi takes it under the
+     // blob's root.
+-    let named = cx.plan.families.access.blob_incoming.get(&src).copied();
++    let named = cx.plan.families.access.incoming_words.get(&src).copied();
+     let x = match named {
+         Some(o) => k32(fb, o)?,
+         None => cx.operand(fb, src)?,
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1257,7 +1257,7 @@ fn select_entry(
+         }
+     };
+     let phi_bytes = phis.charged();
+-    cx.families.access.blob_incoming = phis.blob.clone();
++    cx.families.access.incoming_words = phis.words.clone();
+     cx.phis = phis;
+     // The facts the function holds, on the ledger from the walk to the plan ([`charge_facts`]):
+     // a function sampling many slots holds a fact for each.
+diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/memory/plan.rs
+--- a/crates/metal2vulkan/src/memory/plan.rs
++++ b/crates/metal2vulkan/src/memory/plan.rs
+@@ -1204,7 +1204,9 @@ impl Planner<'_> {
+                             matches!(self.e.module.types().get(ty), Some(Type::Ptr { .. }));
+                         let parts: Box<[(ConstId, TypeId)]> = match &k.value {
+                             _ if pointer => match provenance::named(self.e, &self.layouts, c, m)? {
+-                                Pointee::Null | Pointee::Global(..) => Box::new([]),
++                                Pointee::Null | Pointee::Global(..) | Pointee::Sampler(_) => {
++                                    Box::new([])
++                                }
+                                 Pointee::Other => return Err(escaping()),
+                             },
+                             Const::Null | Const::Undef | Const::Poison => Box::new([]),
+@@ -1316,7 +1318,8 @@ impl Planner<'_> {
+ 
+     /// Write constant `c` of type `ty` as its in-memory bytes at `at` of `out` (little endian,
+     /// the AIR datalayout: [`Planner::parts_at`]), never past its own bytes. A pointer to a
+-    /// constant is the blob offset of the byte it names, where `placed` put it, and null is 0.
++    /// constant is the blob offset of the byte it names, where `placed` put it, a constexpr sampler
++    /// its handle index ([`Candidate::handle`](super::handles::Candidate::handle)), and null is 0.
+     /// Any other pointer or constant expression has no bytes here: placing the constant met every
+     /// such refusal first ([`Planner::blob_nodes`]) and charged the nodes this visits.
+     fn serialize(
+@@ -1347,22 +1350,26 @@ impl Planner<'_> {
+             match &k.value {
+                 Const::Null | Const::Undef | Const::Poison => {}
+                 _ if pointer => {
+-                    let Pointee::Global(g, off) = provenance::named(self.e, &self.layouts, c, m)?
+-                    else {
+-                        return Err(escaping());
+-                    };
+-                    let form = placed
+-                        .binary_search_by_key(&g, |p| p.global)
+-                        .ok()
+-                        .and_then(|i| placed.get(i))
+-                        .map(|p| p.form);
+-                    let Some(ConstGlobalForm::Blob { offset }) = form else {
+-                        return Err(invariant("a named constant outside the blob"));
++                    let word = match provenance::named(self.e, &self.layouts, c, m)? {
++                        Pointee::Global(g, off) => {
++                            let form = placed
++                                .binary_search_by_key(&g, |p| p.global)
++                                .ok()
++                                .and_then(|i| placed.get(i))
++                                .map(|p| p.form);
++                            let Some(ConstGlobalForm::Blob { offset }) = form else {
++                                return Err(invariant("a named constant outside the blob"));
++                            };
++                            offset
++                                .checked_add_signed(off)
++                                .and_then(|o| u32::try_from(o).ok())
++                                .ok_or_else(not_lowered)?
++                        }
++                        Pointee::Sampler(g) => super::handles::constexpr_candidate(self.e, g)
++                            .ok_or_else(|| invariant("a held sampler the entry lacks"))?
++                            .handle(),
++                        Pointee::Null | Pointee::Other => return Err(escaping()),
+                     };
+-                    let word = offset
+-                        .checked_add_signed(off)
+-                        .and_then(|o| u32::try_from(o).ok())
+-                        .ok_or_else(not_lowered)?;
+                     // The pointer's low word; its high word stays 0.
+                     let to = at
+                         .checked_add(4)
+diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
+--- a/crates/metal2vulkan/src/memory/provenance.rs
++++ b/crates/metal2vulkan/src/memory/provenance.rs
+@@ -232,21 +232,71 @@ impl OffsetRange {
+ }
+ 
+ /// The shape of a pointer's offset for typed access chains: a constant, or a constant plus one
+-/// dynamic multiple of each of its strides (one dynamic element index per nested array level).
++/// dynamic multiple of each of its strides (one dynamic element index per nested array level). An
++/// offset that is no single chain's (two that meet, a pointer walking a table) keeps the distance
++/// of its places, which tells the members of a table's rows apart.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum Shape {
+     Empty,
+     Exact(i64),
+-    Strided { base: i64, strides: Strides },
+-    Top,
++    Strided {
++        base: i64,
++        strides: Strides,
++    },
++    /// Any multiple of `step`, which is not 0, from `base`, which is below it. Where such offsets
++    /// meet others the step becomes a divisor of itself, so an offset has few of them.
++    Grid {
++        base: u64,
++        step: u64,
++    },
+ }
+ 
+ impl Shape {
++    /// Any offset.
++    const TOP: Shape = Shape::Grid { base: 0, step: 1 };
++
++    /// Any multiple of `step` from `base`, or `base` itself for a step of 0.
++    fn grid(base: i128, step: u64) -> Shape {
++        match step {
++            0 => i64::try_from(base).map_or(Shape::TOP, Shape::Exact),
++            _ => Shape::Grid {
++                base: base.rem_euclid(i128::from(step)) as u64,
++                step,
++            },
++        }
++    }
++
++    /// One place of the offset, and the common divisor of its distances to the others (0 when it
++    /// is the only one); `None` for no offset.
++    fn spacing(self) -> Option<(i128, u64)> {
++        match self {
++            Shape::Empty => None,
++            Shape::Exact(c) => Some((i128::from(c), 0)),
++            Shape::Strided { base, strides } => {
++                Some((i128::from(base), strides.iter().fold(0, gcd)))
++            }
++            Shape::Grid { base, step } => Some((i128::from(base), step)),
++        }
++    }
++
+     fn join(self, o: Shape) -> Shape {
+-        match (self, o) {
+-            (Shape::Empty, x) | (x, Shape::Empty) => x,
+-            (a, b) if a == b => a,
+-            _ => Shape::Top,
++        match (self.spacing(), o.spacing()) {
++            (None, _) => o,
++            (_, None) => self,
++            _ if self == o => self,
++            (Some((a, s)), Some((b, t))) => {
++                let apart = u64::try_from((a - b).unsigned_abs()).unwrap_or(1);
++                Shape::grid(a, gcd(gcd(s, t), apart))
++            }
++        }
++    }
++
++    /// The offset of a value that changed [`WIDEN_AFTER`] times: no one chain's.
++    fn widened(self) -> Shape {
++        match self.spacing() {
++            None => Shape::Empty,
++            Some((_, 0)) => Shape::TOP,
++            Some((base, step)) => Shape::grid(base, step),
+         }
+     }
+ }
+@@ -281,7 +331,7 @@ impl PtrFact {
+         PtrFact {
+             roots,
+             range: OffsetRange::Top,
+-            shape: Shape::Top,
++            shape: Shape::TOP,
+         }
+     }
+ }
+@@ -685,18 +735,21 @@ pub(super) enum Pointee {
+     Null,
+     /// The byte this far into another program-scope constant.
+     Global(GlobalId, i64),
+-    /// Anything the constant blob holds no address of: a function, a sampler, another space's
+-    /// object, an address made from an integer.
++    /// A constexpr sampler, which the constant blob holds as its handle index.
++    Sampler(GlobalId),
++    /// Anything the constant blob holds no address of: a function, another space's object, an
++    /// address made from an integer.
+     Other,
+ }
+ 
+-/// What pointer constant `c` names, through its casts and constant `getelementptr`s.
+-pub(super) fn named(
++/// The pointer constant `c` is an offset from through casts and constant indices, and that offset;
++/// `None` when an index has no constant place.
++pub(super) fn base_of(
+     e: &Entry,
+     layouts: &TypeLayouts,
+     mut c: ConstId,
+     m: &mut Meter,
+-) -> Result<Pointee, Error> {
++) -> Result<Option<(ConstId, i64)>, Error> {
+     let consts = e.module.consts();
+     let space = |c: ConstId| {
+         consts.ty(c).and_then(|t| match e.module.types().get(t) {
+@@ -711,19 +764,6 @@ pub(super) fn named(
+             .get(c)
+             .ok_or_else(|| invariant("a constant out of range"))?;
+         match &k.value {
+-            Const::Null | Const::Undef | Const::Poison if off == 0 => return Ok(Pointee::Null),
+-            Const::GlobalAddr(g) => {
+-                let held = e
+-                    .module
+-                    .global(*g)
+-                    .is_some_and(|x| x.space == AddrSpace::Constant && x.init.is_some())
+-                    && !e.static_samplers.iter().any(|(s, _)| s == g);
+-                return Ok(if held {
+-                    Pointee::Global(*g, off)
+-                } else {
+-                    Pointee::Other
+-                });
+-            }
+             Const::Expr(ConstExpr::Cast {
+                 op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                 ops: [o],
+@@ -735,14 +775,40 @@ pub(super) fn named(
+                 let sum = delta.and_then(|d| off.checked_add(d));
+                 match sum.filter(|_| terms.is_empty()) {
+                     Some(sum) => (off, c) = (sum, *base),
+-                    None => return Ok(Pointee::Other),
++                    None => return Ok(None),
+                 }
+             }
+-            _ => return Ok(Pointee::Other),
++            _ => return Ok(Some((c, off))),
+         }
+     }
+ }
+ 
++/// What pointer constant `c` names, through its casts and constant `getelementptr`s.
++pub(super) fn named(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    c: ConstId,
++    m: &mut Meter,
++) -> Result<Pointee, Error> {
++    let Some((c, off)) = base_of(e, layouts, c, m)? else {
++        return Ok(Pointee::Other);
++    };
++    let sampler = |g: &GlobalId| e.static_samplers.iter().any(|(s, _)| s == g);
++    Ok(match e.module.consts().get(c).map(|k| &k.value) {
++        Some(Const::Null | Const::Undef | Const::Poison) if off == 0 => Pointee::Null,
++        Some(Const::GlobalAddr(g)) if sampler(g) && off == 0 => Pointee::Sampler(*g),
++        Some(Const::GlobalAddr(g))
++            if !sampler(g)
++                && e.module
++                    .global(*g)
++                    .is_some_and(|x| x.space == AddrSpace::Constant && x.init.is_some()) =>
++        {
++            Pointee::Global(*g, off)
++        }
++        _ => Pointee::Other,
++    })
++}
++
+ /// Every pointer the initializer of program-scope constant `g` holds: its byte offset in the
+ /// constant, the address space it points into, and what it names. A work unit per part that holds
+ /// a pointer; the list is charged to the ledger and is the caller's to keep.
+@@ -828,15 +894,11 @@ fn may_point(f: PtrFact, lo: i128, hi: i128) -> bool {
+             return false;
+         }
+     }
+-    match f.shape {
+-        Shape::Empty => false,
+-        Shape::Exact(c) => (lo..=hi).contains(&i128::from(c)),
+-        Shape::Top => true,
+-        // Every offset is the base plus a multiple of the strides' common divisor.
+-        Shape::Strided { base, strides } => {
+-            let step = strides.iter().fold(0u64, gcd);
+-            step == 0 || (hi - i128::from(base)).rem_euclid(i128::from(step)) <= hi - lo
+-        }
++    match f.shape.spacing() {
++        None => false,
++        Some((c, 0)) => (lo..=hi).contains(&c),
++        // Every offset is the base plus a multiple of the step.
++        Some((base, step)) => (hi - base).rem_euclid(i128::from(step)) <= hi - lo,
+     }
+ }
+ 
+@@ -1469,25 +1531,32 @@ impl<'a> Cx<'a> {
+                 None => Strides::one(stride).map(Some),
+                 Some(acc) => acc.with(stride).map(Some),
+             });
++        // The offset when no one chain has it.
++        let loose = || {
++            let (Some((from, step)), Some(d)) = (base.shape.spacing(), delta) else {
++                return Shape::TOP;
++            };
++            let strides = terms.iter().map(|&(_, stride)| stride);
++            Shape::grid(from + i128::from(d), strides.fold(step, gcd))
++        };
+         let shape = match (base.shape, delta, added) {
+             (Shape::Empty, _, _) => Shape::Empty,
+-            (_, None, _) | (_, _, None) => Shape::Top,
+             (Shape::Exact(c), Some(d), Some(None)) => {
+-                c.checked_add(d).map_or(Shape::Top, Shape::Exact)
++                c.checked_add(d).map_or(Shape::TOP, Shape::Exact)
+             }
+             (Shape::Exact(c), Some(d), Some(Some(strides))) => c
+                 .checked_add(d)
+-                .map_or(Shape::Top, |base| Shape::Strided { base, strides }),
++                .map_or(Shape::TOP, |base| Shape::Strided { base, strides }),
+             (Shape::Strided { base, strides }, Some(d), Some(more)) => {
+                 match (
+                     base.checked_add(d),
+                     more.map_or(Some(strides), |m| strides.union(m)),
+                 ) {
+                     (Some(base), Some(strides)) => Shape::Strided { base, strides },
+-                    _ => Shape::Top,
++                    _ => loose(),
+                 }
+             }
+-            (Shape::Top, _, _) => Shape::Top,
++            (_, None, _) | (_, _, None) | (Shape::Grid { .. }, _, _) => loose(),
+         };
+         Ok(PtrFact {
+             roots: base.roots,
+@@ -1756,6 +1825,17 @@ impl<'a> Cx<'a> {
+         Ok(self.held.get(&g).map_or(&[], |h| h))
+     }
+ 
++    /// Whether every root of `f` is a constexpr sampler or null, and some root is one.
++    fn sampler_roots(&self, f: PtrFact) -> bool {
++        let roots = self.sets.get(f.roots);
++        roots.iter().any(|r| *r != Root::Null)
++            && roots.iter().all(|r| match r {
++                Root::Null => true,
++                Root::Global(g) => self.e.static_samplers.iter().any(|(s, _)| s == g),
++                _ => false,
++            })
++    }
++
+     /// The fact of a pointer of type `ty` loaded from program-scope constants at `f`: the pointers
+     /// their initializers hold at the offsets `f` may have, each the address it names. `None` when
+     /// `f` reaches anything but such constants, or a pointer the blob holds no address for: the
+@@ -1786,6 +1866,7 @@ impl<'a> Cx<'a> {
+             let (root, at) = match what {
+                 Pointee::Null => (Root::Null, 0),
+                 Pointee::Global(g, at) if Some(space) == self.space_of(ty) => (Root::Global(g), at),
++                Pointee::Sampler(g) if Some(space) == self.space_of(ty) => (Root::Global(g), 0),
+                 _ => return Ok(None),
+             };
+             let s = self.sets.single(root, m)?;
+@@ -1833,7 +1914,7 @@ fn alloca_shape(shape: Shape) -> Option<alloca::Shape> {
+     match shape {
+         Shape::Exact(c) => Some(alloca::Shape::Exact(c)),
+         Shape::Strided { base, strides } => Some(alloca::Shape::Strided { base, strides }),
+-        Shape::Empty | Shape::Top => None,
++        Shape::Empty | Shape::Grid { .. } => None,
+     }
+ }
+ 
+@@ -2672,9 +2753,7 @@ fn fixpoint(
+                 if new.range != OffsetRange::Empty {
+                     new.range = OffsetRange::Top;
+                 }
+-                if new.shape != Shape::Empty {
+-                    new.shape = Shape::Top;
+-                }
++                new.shape = new.shape.widened();
+             }
+             if let Some(c) = cx.changes.get_mut(i) {
+                 *c = changes;
+@@ -2898,9 +2977,12 @@ impl Walk<'_, '_> {
+                 }
+             }
+             // A constant's pointer is an offset in the blob, which only a load of it as a pointer
+-            // reads: its bytes are no Metal address.
++            // reads: its bytes are no Metal address. An access of a member beside it, at whatever
++            // elements of the arrays around it, reads none of them.
+             if let Root::Global(g) = r {
+-                let bytes = plain.and_then(|a| self.cx.space_of(a)).is_none();
++                let bytes = plain.is_none_or(|a| {
++                    self.cx.space_of(a).is_none() && !self.global_typed(g, fact.shape, a)
++                });
+                 let holds = e
+                     .module
+                     .global(g)
+@@ -3378,9 +3460,12 @@ impl Walk<'_, '_> {
+         if let Some(h) = exact_member(e, &self.cx.abi, roots, fact).and_then(|mem| mem.handle()) {
+             self.seed(Value::Inst(id), Class::Handle(HandleClass::of_abi(h)), m)?;
+         }
+-        // A pointer a program-scope constant holds points at another one's bytes.
++        // A pointer a program-scope constant holds points at another one's bytes, or is a sampler.
+         if self.cx.constant_roots(fact) {
+             let loaded = self.cx.get(Value::Inst(id), m)?;
++            if self.cx.sampler_roots(loaded) {
++                return self.seed(Value::Inst(id), Class::Handle(HandleClass::Sampler), m);
++            }
+             if self.cx.constant_roots(loaded) {
+                 return self.seed(Value::Inst(id), Class::Byte, m);
+             }
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -77,7 +77,7 @@ use crate::air::ir::{
+ use crate::budget::{tree_bytes, Meter};
+ use crate::error::Error;
+ 
+-use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root, Shape};
++use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root};
+ 
+ /// Where a pointer access into a cell lands.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+@@ -103,19 +103,17 @@ impl Slot {
+     }
+ }
+ 
+-/// The places an access of `bytes` bytes at a strided offset may have in an alloca of `size` bytes,
+-/// and their distance: those of its range that lie wholly inside the alloca, outside which Metal
+-/// defines no access. `None` when the offset is not strided, two places would overlap, or there are
+-/// too many to list.
++/// The places an access of `bytes` bytes at an offset with a step may have in an alloca of `size`
++/// bytes, and their distance: those of its range that lie wholly inside the alloca, outside which
++/// Metal defines no access. `None` when the offset is one place, two places would overlap, or there
++/// are too many to list.
+ fn places(
+     fact: PtrFact,
+     size: Option<i64>,
+     bytes: i64,
+ ) -> Option<(std::ops::RangeInclusive<i64>, usize)> {
+-    let Shape::Strided { base, strides } = fact.shape else {
+-        return None;
+-    };
+-    let step = strides.iter().fold(0, |g, s| super::gcd(g, s));
++    let (base, step) = fact.shape.spacing()?;
++    let base = i64::try_from(base).ok()?;
+     let step = i64::try_from(step).ok().filter(|&s| s >= bytes)?;
+     let last = size?.checked_sub(bytes)?;
+     let (lo, hi) = match fact.range {
+diff --git a/crates/metal2vulkan/src/memory/provenance/objects.rs b/crates/metal2vulkan/src/memory/provenance/objects.rs
+--- a/crates/metal2vulkan/src/memory/provenance/objects.rs
++++ b/crates/metal2vulkan/src/memory/provenance/objects.rs
+@@ -39,7 +39,7 @@ use crate::air::abi::{
+ use crate::budget::{Meter, LAYOUT_NESTING};
+ use crate::error::Error;
+ 
+-use super::{OffsetRange, PtrFact, Reach, Shape};
++use super::{OffsetRange, PtrFact, Reach};
+ 
+ /// Whether a handle is an indirect-command object: a command buffer or a compute or render
+ /// pipeline state.
+@@ -416,14 +416,11 @@ impl ObjectBuffer {
+         if hi < lo {
+             return Ok(false);
+         }
+-        let (base, step) = match fact.shape {
+-            Shape::Empty => return Ok(false),
+-            Shape::Exact(o) => (o, 0),
+-            Shape::Strided { base, strides } => match i64::try_from(strides.iter().fold(0, gcd)) {
+-                Ok(step) if step > 0 => (base, step),
+-                _ => return Ok(true),
+-            },
+-            Shape::Top => (lo, 1),
++        let Some((base, step)) = fact.shape.spacing() else {
++            return Ok(false);
++        };
++        let (Ok(base), Ok(step)) = (i64::try_from(base), i64::try_from(step)) else {
++            return Ok(true);
+         };
+         let bytes = |(a, b): (i64, i64), m: &mut Meter| {
+             self.buffer_bytes(structs, contains, leaf, (a, b), limit, m)
+diff --git a/crates/metal2vulkan/src/memory/provenance/objects/tests.rs b/crates/metal2vulkan/src/memory/provenance/objects/tests.rs
+--- a/crates/metal2vulkan/src/memory/provenance/objects/tests.rs
++++ b/crates/metal2vulkan/src/memory/provenance/objects/tests.rs
+@@ -1,6 +1,7 @@
+ //! The object layouts and overlap test are linear in the layout graph: a layout shared by many
+ //! members is visited once, and an access descends only into the elements it covers partly.
+ 
++use super::super::Shape;
+ use super::*;
+ use crate::air::abi::{
+     AbiInt, ArgTypeInfo, BufferArg, IndirectArg, ObjectArg, ParamRole, Slot, UserKey,
+@@ -203,7 +204,7 @@ fn an_access_as_wide_as_its_step_is_one_test() {
+     let words = crate::memory::alloca::Strides::one(4).expect("stride");
+     let data_end = 4 * i64::from(n);
+     for shape in [
+-        Shape::Top,
++        Shape::TOP,
+         Shape::Strided {
+             base: 0,
+             strides: words,
+diff --git a/crates/metal2vulkan/src/memory/tables.rs b/crates/metal2vulkan/src/memory/tables.rs
+--- a/crates/metal2vulkan/src/memory/tables.rs
++++ b/crates/metal2vulkan/src/memory/tables.rs
+@@ -1,5 +1,5 @@
+ //! What the memory analysis reads in another form: tables of resources that a pointer mixes with
+-//! others, and rows copied out of constant tables that hold pointers.
++//! others, rows copied out of constant tables that hold pointers, and constants in thread memory.
+ //!
+ //! # Tables of resources
+ //!
+@@ -22,6 +22,20 @@
+ //! memory (its lowered representation), so such a copy moves no bytes. [`rows`] makes it a load
+ //! and a store of each pointer and of the data beside them.
+ //!
++//! A copy of eight bytes is a load and a store of an integer in Metal's own compiler. Where they
++//! are a pointer, [`moved_pointers`] gives both its type, out of constant memory and between the
++//! function's own objects alike. Between objects of the function's own that are read and written at
++//! constant places only, the analysis itself follows the integer (`provenance::cells`), so there it
++//! stays.
++//!
++//! # Constants in thread memory
++//!
++//! A program-scope `constexpr sampler s` is a constant object in thread memory that holds the
++//! sampler, and `c ? s : c2 ? t : u` a choice of their addresses, loaded from. Thread memory is the
++//! function's own, so [`thread_constants`] gives the function each such object it names: an alloca
++//! of it, filled at the entry with its initializer, as Metal's own compiler leaves a local one.
++//! Pointers into it then merge with any other thread pointer's.
++//!
+ //! [`Repr::HandleArray`]: super::provenance::Repr::HandleArray
+ //! [`Repr::BufferTable`]: super::provenance::Repr::BufferTable
+ 
+@@ -54,6 +68,8 @@ struct Kept {
+ /// `e` with its rows and tables in the forms the memory analysis follows (module docs), or `e` as
+ /// it was.
+ pub fn own(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
++    let e = thread_constants(e, m)?;
++    let e = moved_pointers(e, m)?;
+     let e = rows(e, m)?;
+     let before = m.ledger();
+     let kept = kept(&e, m);
+@@ -66,7 +82,7 @@ pub fn own(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
+     edit(e, m, |parts, old, m| {
+         let v = Vocab::new(parts, m)?;
+         let mut out = Body::default();
+-        let mut copies = Vec::new();
++        let mut copies = BTreeMap::new();
+         for k in &kept {
+             let elem = parts.types.intern(Type::Ptr { space: k.space }, m)?;
+             let len = u64::from(k.count);
+@@ -77,9 +93,13 @@ pub fn own(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
+                 align: Align::from_bytes(8),
+             };
+             let copy = v.push(&mut out, v.thread, copy, m)?;
+-            copies.push((k.param, copy));
++            copies.insert(Value::Arg(k.param), copy);
+         }
+-        for (k, &(param, copy)) in kept.iter().zip(&copies) {
++        for k in &kept {
++            let param = Value::Arg(k.param);
++            let Some(&copy) = copies.get(&param) else {
++                continue;
++            };
+             let ty = parts.types.intern(Type::Ptr { space: k.space }, m)?;
+             for i in 0..u64::from(k.count) {
+                 let part = Part {
+@@ -87,19 +107,245 @@ pub fn own(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
+                     ty,
+                     align: Align::from_bytes(8),
+                 };
+-                v.copy(
+-                    parts,
+-                    &mut out,
+-                    (Value::Arg(param), v.thread, copy),
+-                    part,
+-                    m,
+-                )?;
++                v.copy(parts, &mut out, (param, v.thread, copy), part, m)?;
+             }
+         }
+         rebuild((parts, &v), old, out, &copies, &BTreeMap::new(), m)
+     })
+ }
+ 
++/// The most parts of one constant in thread memory the function is given: each is a store at its
++/// entry.
++const MAX_THREAD_PARTS: usize = 1024;
++
++/// A constant object in thread memory: its type, its alignment, and the constant each scalar,
++/// vector or pointer of it holds (`None` for zero). An undefined part is left out.
++struct ThreadConstant {
++    global: GlobalId,
++    ty: TypeId,
++    align: Option<Align>,
++    parts: Vec<(Part, Option<ConstId>)>,
++}
++
++/// `e` with each constant object in thread memory that its function names made an object of the
++/// function's own. One whose bytes are not all known here stays, and is refused where it is placed
++/// (`plan::Planner::place_consts`).
++fn thread_constants(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
++    let before = m.ledger();
++    let named = named_thread_constants(&e, m);
++    let spent = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX);
++    m.release(spent);
++    let (objects, addresses) = named?;
++    if objects.is_empty() {
++        return Ok(e);
++    }
++    edit(e, m, |parts, old, m| {
++        let v = Vocab::new(parts, m)?;
++        let mut out = Body::default();
++        let mut own = BTreeMap::new();
++        for o in &objects {
++            let alloca = InstKind::Alloca {
++                ty: o.ty,
++                count: Value::Const(v.index(parts, 1, m)?),
++                align: o.align,
++            };
++            let at = v.push(&mut out, v.thread, alloca, m)?;
++            own.insert(o.global, at);
++            for &(part, value) in &o.parts {
++                let value = match value {
++                    Some(c) => c,
++                    None => parts.consts.intern(
++                        Constant {
++                            ty: part.ty,
++                            value: Const::Null,
++                        },
++                        m,
++                    )?,
++                };
++                let ptr = v.place(parts, &mut out, (at, v.thread), part.at, m)?;
++                let store = InstKind::Store {
++                    val: Value::Const(value),
++                    ptr,
++                    align: part.align,
++                    volatile: false,
++                    atomic: None,
++                };
++                v.push(&mut out, v.void, store, m)?;
++            }
++        }
++        let mut copies = BTreeMap::new();
++        for (c, (g, off)) in &addresses {
++            let Some(&object) = own.get(g) else { continue };
++            let at = v.place(parts, &mut out, (object, v.thread), *off, m)?;
++            copies.insert(Value::Const(*c), at);
++        }
++        rebuild((parts, &v), old, out, &copies, &BTreeMap::new(), m)
++    })
++}
++
++/// The address constants of the function that lead into constant objects in thread memory, each
++/// with its object and the offset in it.
++type Addresses = BTreeMap<ConstId, (GlobalId, u64)>;
++
++/// The constant objects in thread memory the function of `e` names, and its constants that name
++/// them.
++fn named_thread_constants(
++    e: &Entry,
++    m: &mut Meter,
++) -> Result<(Vec<ThreadConstant>, Addresses), Error> {
++    let none = (Vec::new(), BTreeMap::new());
++    let types = e.module.types();
++    let thread = |g: GlobalId| {
++        e.module
++            .global(g)
++            .filter(|x| x.space == AddrSpace::Thread && !x.externally_initialized)
++            .and_then(|x| Some((x, x.init?)))
++    };
++    let mut globals = e.module.parts().globals.iter();
++    if !globals.any(|(g, _)| thread(g).is_some()) {
++        return Ok(none);
++    }
++    let body = body_of(e)?;
++    let layouts = TypeLayouts::new(&e.layout, types, m)?;
++    let entry = crate::budget::tree_bytes(1, std::mem::size_of::<(ConstId, (GlobalId, u64))>());
++    let mut seen = BTreeSet::new();
++    let mut addresses = BTreeMap::new();
++    for inst in body.insts.values() {
++        let mut used = Vec::new();
++        inst.kind.for_each_value(|v| {
++            if let Value::Const(c) = v {
++                used.push(c);
++            }
++        });
++        for c in used {
++            m.tick(1)?;
++            let pointer = e.module.consts().ty(c).and_then(|t| types.ptr_space(t));
++            if pointer != Some(AddrSpace::Thread) || seen.contains(&c) {
++                continue;
++            }
++            m.charge(entry.saturating_mul(2))?;
++            seen.insert(c);
++            let Some((base, off)) = provenance::base_of(e, &layouts, c, m)? else {
++                continue;
++            };
++            if let (Some(Const::GlobalAddr(g)), Ok(off)) = (
++                e.module.consts().get(base).map(|k| &k.value),
++                u64::try_from(off),
++            ) {
++                if thread(*g).is_some() {
++                    addresses.insert(c, (*g, off));
++                }
++            }
++        }
++    }
++    let named: BTreeSet<GlobalId> = addresses.values().map(|&(g, _)| g).collect();
++    let mut objects = Vec::new();
++    for g in named {
++        let Some((global, init)) = thread(g) else {
++            continue;
++        };
++        if let Some(parts) = held_parts(e, &layouts, (init, global.value_ty), m)? {
++            objects.push(ThreadConstant {
++                global: g,
++                ty: global.value_ty,
++                align: global.align,
++                parts,
++            });
++        }
++    }
++    Ok((objects, addresses))
++}
++
++/// What each scalar, vector and pointer of constant `init` of type `ty` holds, by offset, without
++/// the undefined ones. `None` when a part has no constant value of its own, or there are more than
++/// [`MAX_THREAD_PARTS`].
++fn held_parts(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    (init, ty): (ConstId, TypeId),
++    m: &mut Meter,
++) -> Result<Option<Vec<(Part, Option<ConstId>)>>, Error> {
++    let Some(size) = layouts.alloc_size(ty) else {
++        return Ok(None);
++    };
++    // Where the scalars, vectors and pointers lie, whatever they hold.
++    let Some(places) = fields(e, layouts, ty, (0, size), m)? else {
++        return Ok(None);
++    };
++    if places.len() > MAX_THREAD_PARTS {
++        return Ok(None);
++    }
++    m.charge(
++        places
++            .len()
++            .saturating_mul(std::mem::size_of::<(Part, Option<ConstId>)>()),
++    )?;
++    let mut out = Vec::with_capacity(places.len());
++    for part in places {
++        match held_at(e, layouts, (init, ty), part, m)? {
++            Held::Undefined => {}
++            Held::Zero => out.push((part, None)),
++            Held::Constant(c) => out.push((part, Some(c))),
++            Held::Unknown => return Ok(None),
++        }
++    }
++    Ok(Some(out))
++}
++
++/// What a part of an initializer is.
++enum Held {
++    Undefined,
++    Zero,
++    Constant(ConstId),
++    Unknown,
++}
++
++/// What constant `c` of type `ty` holds at `part`, one of its scalars, vectors or pointers.
++fn held_at(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    (mut c, mut ty): (ConstId, TypeId),
++    part: Part,
++    m: &mut Meter,
++) -> Result<Held, Error> {
++    let types = e.module.types();
++    let mut at = part.at;
++    loop {
++        m.tick(1)?;
++        let value = e.module.consts().get(c).map(|k| &k.value);
++        match value {
++            Some(Const::Undef | Const::Poison) => return Ok(Held::Undefined),
++            Some(Const::Null) => return Ok(Held::Zero),
++            _ => {}
++        }
++        // The element the part lies in, its type, and where it starts.
++        let inside = match types.get(ty) {
++            Some(Type::Struct { fields, .. }) => layouts.field_offsets(ty).and_then(|offs| {
++                let i = offs.partition_point(|&o| o <= at).checked_sub(1)?;
++                Some((i, *fields.get(i)?, *offs.get(i)?))
++            }),
++            Some(Type::Array { elem, .. }) => layouts
++                .alloc_size(*elem)
++                .and_then(|stride| Some((at.checked_div(stride)?, stride)))
++                .and_then(|(i, stride)| Some((usize::try_from(i).ok()?, *elem, i * stride))),
++            _ if ty == part.ty && at == 0 => {
++                return Ok(match value {
++                    Some(_) => Held::Constant(c),
++                    None => Held::Unknown,
++                })
++            }
++            _ => None,
++        };
++        let (Some((i, t, start)), Some(Const::Aggregate(elems))) = (inside, value) else {
++            return Ok(Held::Unknown);
++        };
++        let Some(&elem) = elems.get(i) else {
++            return Ok(Held::Unknown);
++        };
++        (c, ty, at) = (elem, t, at - start);
++    }
++}
++
+ /// `e` with every copy of a row of a constant table that holds pointers made part by part.
+ fn rows(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
+     let rows = held_rows(&e, m)?;
+@@ -108,7 +354,14 @@ fn rows(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
+     }
+     edit(e, m, |parts, old, m| {
+         let v = Vocab::new(parts, m)?;
+-        rebuild((parts, &v), old, Body::default(), &[], &rows, m)
++        rebuild(
++            (parts, &v),
++            old,
++            Body::default(),
++            &BTreeMap::new(),
++            &rows,
++            m,
++        )
+     })
+ }
+ 
+@@ -170,11 +423,7 @@ fn held_rows(e: &Entry, m: &mut Meter) -> Result<BTreeMap<InstId, Row>, Error> {
+     if !e.module.parts().globals.iter().any(|(_, g)| holds(g)) {
+         return Ok(rows);
+     }
+-    let body = e
+-        .module
+-        .func(e.func)
+-        .and_then(|f| f.body.as_ref())
+-        .ok_or_else(|| invariant("the entry has no body"))?;
++    let body = body_of(e)?;
+     let layouts = TypeLayouts::new(&e.layout, types, m)?;
+     for (id, inst) in body.insts.iter() {
+         m.tick(1)?;
+@@ -194,26 +443,14 @@ fn held_rows(e: &Entry, m: &mut Meter) -> Result<BTreeMap<InstId, Row>, Error> {
+         let Some(len) = provenance::const_index(e, len).and_then(|l| u64::try_from(l).ok()) else {
+             continue;
+         };
+-        let Some((g, base, step)) = table_place(e, &layouts, body, src, m)? else {
++        let Some((Object::Global(g), base, step)) = table_place(e, &layouts, body, src, m)? else {
+             continue;
+         };
+         let Some(global) = e.module.global(g).filter(|g| holds(g)) else {
+             continue;
+         };
+-        let size = layouts.alloc_size(global.value_ty).unwrap_or(0);
+-        let mut row: Option<Vec<Part>> = None;
+-        let mut same = true;
+-        let mut at = base;
+-        while same && at.checked_add(len).is_some_and(|end| end <= size) {
+-            let here = fields(e, &layouts, global.value_ty, (at, at + len), m)?;
+-            same &= here.is_some() && (row.is_none() || row == here);
+-            row = here;
+-            if step == 0 {
+-                break;
+-            }
+-            at = at.saturating_add(step);
+-        }
+-        let Some(parts) = row.filter(|_| same) else {
++        let place = (base, step, len);
++        let Some(parts) = parts_at(e, &layouts, global.value_ty, place, m)? else {
+             continue;
+         };
+         if parts.iter().any(|p| types.holds_pointer(p.ty)) {
+@@ -224,6 +461,239 @@ fn held_rows(e: &Entry, m: &mut Meter) -> Result<BTreeMap<InstId, Row>, Error> {
+     Ok(rows)
+ }
+ 
++fn body_of(e: &Entry) -> Result<&Body, Error> {
++    e.module
++        .func(e.func)
++        .and_then(|f| f.body.as_ref())
++        .ok_or_else(|| invariant("the entry has no body"))
++}
++
++/// The parts of the `len` bytes of an object of type `ty` that start at `base` or any number of
++/// `step`s after it ([`fields`]), when they are the same wherever that is.
++fn parts_at(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    ty: TypeId,
++    (base, step, len): (u64, u64, u64),
++    m: &mut Meter,
++) -> Result<Option<Vec<Part>>, Error> {
++    let size = layouts.alloc_size(ty).unwrap_or(0);
++    let mut row: Option<Vec<Part>> = None;
++    let mut at = base;
++    while at.checked_add(len).is_some_and(|end| end <= size) {
++        let here = fields(e, layouts, ty, (at, at + len), m)?;
++        if here.is_none() || (row.is_some() && row != here) {
++            return Ok(None);
++        }
++        row = here;
++        if step == 0 {
++            break;
++        }
++        at = at.saturating_add(step);
++    }
++    Ok(row)
++}
++
++/// `e` with each pointer that it copies as an integer copied as the pointer (module docs).
++fn moved_pointers(e: Entry, m: &mut Meter) -> Result<Entry, Error> {
++    let (loads, stores) = pointer_words(&e, m)?;
++    if loads.is_empty() && stores.is_empty() {
++        return Ok(e);
++    }
++    edit(e, m, |_, old, m| {
++        let mut out = Body::default();
++        for (id, inst) in old.insts.iter() {
++            m.tick(1)?;
++            let mut inst = inst.clone();
++            if let (Some(&ty), InstKind::Load { range, .. }) = (loads.get(&id), &mut inst.kind) {
++                (inst.ty, *range) = (ty, None);
++            }
++            if let (Some(&of), InstKind::Store { val, .. }) = (stores.get(&id), &mut inst.kind) {
++                *val = Value::Const(of);
++            }
++            out.push_inst(inst, m)?;
++        }
++        for (_, block) in old.blocks.iter() {
++            let (start, end, name) = (block.start, block.end, block.name);
++            out.blocks.push(Block { start, end, name }, m)?;
++        }
++        let end = u32::try_from(old.insts.len()).map_err(|_| invariant("instruction ids"))?;
++        Ok((out, (0..=end).collect()))
++    })
++}
++
++/// The loads of `e` that read a pointer as an eight-byte integer which only stores into thread
++/// memory use, each with the pointer's type, and the stores there of a constant's address as an
++/// integer, each with the address. What is read is a constant object or one of the function's own,
++/// whose type has a pointer at every place the load may start, and not a copy from one constant
++/// place to others of the function's objects that are only accessed so ([`roaming`]).
++#[allow(clippy::type_complexity)]
++fn pointer_words(
++    e: &Entry,
++    m: &mut Meter,
++) -> Result<(BTreeMap<InstId, TypeId>, BTreeMap<InstId, ConstId>), Error> {
++    const WORD: u64 = 8;
++    let body = body_of(e)?;
++    let types = e.module.types();
++    let (mut loads, mut stores) = (BTreeMap::new(), BTreeMap::new());
++    let in_thread = |v: Value| {
++        let ty = match v {
++            Value::Inst(i) => body.insts.get(i).map(|i| i.ty),
++            Value::Const(c) => e.module.consts().get(c).map(|c| c.ty),
++            Value::Arg(_) => None,
++        };
++        ty.and_then(|t| types.ptr_space(t)) == Some(AddrSpace::Thread)
++    };
++    let entry = std::mem::size_of::<(InstId, TypeId)>();
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        match inst.kind {
++            InstKind::Load {
++                ptr,
++                volatile: false,
++                atomic: None,
++                ..
++            } if matches!(types.get(inst.ty), Some(Type::Int(64))) => {
++                m.charge(entry)?;
++                loads.insert(id, ptr);
++            }
++            InstKind::Store {
++                val: Value::Const(c),
++                ptr,
++                volatile: false,
++                atomic: None,
++                ..
++            } if in_thread(ptr) => {
++                let Some(c) = e.module.consts().get(c) else {
++                    continue;
++                };
++                if let (
++                    Const::Expr(ConstExpr::Cast {
++                        op: CastOp::PtrToInt,
++                        ops: [of],
++                    }),
++                    Some(Type::Int(64)),
++                ) = (&c.value, types.get(c.ty))
++                {
++                    m.charge(entry)?;
++                    stores.insert(id, *of);
++                }
++            }
++            _ => {}
++        }
++    }
++    let mut copies = Vec::new();
++    for (_, inst) in body.insts.iter() {
++        if loads.is_empty() {
++            break;
++        }
++        m.tick(1)?;
++        let moved = match inst.kind {
++            InstKind::Store {
++                val,
++                ptr,
++                volatile: false,
++                atomic: None,
++                ..
++            } if val != ptr && in_thread(ptr) => Some(val),
++            _ => None,
++        };
++        if let (InstKind::Store { ptr, .. }, Some(Value::Inst(i))) = (&inst.kind, moved) {
++            if loads.contains_key(&i) {
++                m.charge(entry)?;
++                copies.push((i, *ptr));
++            }
++        }
++        inst.kind.for_each_value(|v| {
++            if let (Value::Inst(i), true) = (v, moved != Some(v)) {
++                loads.remove(&i);
++            }
++        });
++    }
++    let mut pointers = BTreeMap::new();
++    if loads.is_empty() {
++        return Ok((pointers, stores));
++    }
++    let layouts = TypeLayouts::new(&e.layout, types, m)?;
++    let roaming = roaming(e, &layouts, body, m)?;
++    // The loads some store of which is not to one constant place of an object only accessed so.
++    let mut elsewhere = BTreeSet::new();
++    for (load, to) in copies {
++        let to = table_place(e, &layouts, body, to, m)?;
++        if !matches!(to, Some((Object::Own(a, _), _, 0)) if !roaming.contains(&a)) {
++            elsewhere.insert(load);
++        }
++    }
++    for (id, ptr) in loads {
++        let Some((object, base, step)) = table_place(e, &layouts, body, ptr, m)? else {
++            continue;
++        };
++        let ty = match object {
++            Object::Global(g) => e.module.global(g).map(|g| g.value_ty),
++            Object::Own(a, _) if step == 0 && !roaming.contains(&a) && !elsewhere.contains(&id) => {
++                continue;
++            }
++            Object::Own(_, ty) => Some(ty),
++        };
++        let Some(ty) = ty.filter(|&t| types.holds_pointer(t)) else {
++            continue;
++        };
++        let parts = parts_at(e, &layouts, ty, (base, step, WORD), m)?;
++        if let Some([part]) = parts.as_deref() {
++            if types.ptr_space(part.ty).is_some() {
++                m.charge(entry)?;
++                pointers.insert(id, part.ty);
++            }
++        }
++    }
++    Ok((pointers, stores))
++}
++
++/// The function's own objects that an address with an index not constant leads into, or a merge of
++/// addresses at more than one place.
++fn roaming(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    body: &Body,
++    m: &mut Meter,
++) -> Result<BTreeSet<InstId>, Error> {
++    let mut out = BTreeSet::new();
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        if e.module.types().ptr_space(inst.ty) != Some(AddrSpace::Thread) {
++            continue;
++        }
++        let of: Vec<Value> = match &inst.kind {
++            InstKind::Gep { indices, .. }
++                if indices.iter().any(|i| !matches!(i, Value::Const(_))) =>
++            {
++                vec![Value::Inst(id)]
++            }
++            InstKind::Select { t, f, .. } => vec![*t, *f],
++            InstKind::Phi { incoming, .. } => incoming.iter().map(|(v, _)| *v).collect(),
++            _ => continue,
++        };
++        let mut at = BTreeSet::new();
++        let mut own = Vec::new();
++        for v in of {
++            match table_place(e, layouts, body, v, m)? {
++                Some((Object::Own(a, _), base, step)) => {
++                    at.insert((base, step));
++                    own.push(a);
++                }
++                Some((Object::Global(_), ..)) | None => {
++                    at.insert((0, 1));
++                }
++            }
++        }
++        if at.iter().any(|&(_, step)| step != 0) || at.len() > 1 {
++            m.charge(own.len().saturating_mul(std::mem::size_of::<InstId>()))?;
++            out.extend(own);
++        }
++    }
++    Ok(out)
++}
++
+ /// The scalars, vectors and pointers of a value of type `ty` in its bytes `from..to`, each from
+ /// `from`, without the padding between them. `None` when one crosses an end.
+ fn fields(
+@@ -285,31 +755,40 @@ fn fields(
+     Ok(Some(out))
+ }
+ 
+-/// The constant `v` points into, the least offset it may have, and the distance between any two
+-/// (0 when it has one), when `v` is an address computed from the constant's own.
++/// What an address is computed from: a program-scope object, or one of the function's own, with the
++/// type it is made with.
++#[derive(Clone, Copy)]
++enum Object {
++    Global(GlobalId),
++    Own(InstId, TypeId),
++}
++
++/// The object `v` points into, the least offset it may have, and the distance between any two
++/// (0 when it has one), when `v` is an address computed from the object's own.
+ fn table_place(
+     e: &Entry,
+     layouts: &TypeLayouts,
+     body: &Body,
+     mut v: Value,
+     m: &mut Meter,
+-) -> Result<Option<(GlobalId, u64, u64)>, Error> {
++) -> Result<Option<(Object, u64, u64)>, Error> {
+     let (mut off, mut step) = (0i64, 0u64);
++    // An index from the object's start: the least place is the remainder.
++    let place = |object: Object, off: i64, step: u64| {
++        let base = if step == 0 {
++            u64::try_from(off).ok()
++        } else {
++            i64::try_from(step)
++                .ok()
++                .and_then(|s| u64::try_from(off.rem_euclid(s)).ok())
++        };
++        base.map(|b| (object, b, step))
++    };
+     loop {
+         m.tick(1)?;
+         let (src_ty, base, idx): (TypeId, Value, Vec<Value>) = match v {
+             Value::Const(c) => match e.module.consts().get(c).map(|k| &k.value) {
+-                Some(Const::GlobalAddr(g)) => {
+-                    // An index from the constant's start: the least place is the remainder.
+-                    let base = if step == 0 {
+-                        u64::try_from(off).ok()
+-                    } else {
+-                        i64::try_from(step)
+-                            .ok()
+-                            .and_then(|s| u64::try_from(off.rem_euclid(s)).ok())
+-                    };
+-                    return Ok(base.map(|b| (*g, b, step)));
+-                }
++                Some(Const::GlobalAddr(g)) => return Ok(place(Object::Global(*g), off, step)),
+                 Some(Const::Expr(ConstExpr::Cast {
+                     op: CastOp::Bitcast,
+                     ops: [o],
+@@ -342,6 +821,11 @@ fn table_place(
+                     indices,
+                     ..
+                 }) => (*src_ty, *base, indices.to_vec()),
++                Some(InstKind::Alloca { ty, count, .. })
++                    if provenance::const_index(e, *count) == Some(1) =>
++                {
++                    return Ok(place(Object::Own(i, *ty), off, step));
++                }
+                 _ => return Ok(None),
+             },
+             Value::Arg(_) => return Ok(None),
+@@ -484,6 +968,24 @@ impl Vocab {
+         Ok(Value::Inst(out.push_inst(Inst { ty, kind }, m)?))
+     }
+ 
++    /// The address `at` bytes into `base`, a pointer of type `ptr`.
++    fn place(
++        &self,
++        parts: &mut ModuleParts,
++        out: &mut Body,
++        (base, ptr): (Value, TypeId),
++        at: u64,
++        m: &mut Meter,
++    ) -> Result<Value, Error> {
++        let kind = InstKind::Gep {
++            src_ty: self.byte,
++            base,
++            indices: Box::new([Value::Const(self.index(parts, at, m)?)]),
++            inbounds: true,
++        };
++        self.push(out, ptr, kind, m)
++    }
++
+     /// Load `part` from `src`, a pointer of type `from`, and store it at the same place from `dst`.
+     fn copy(
+         &self,
+@@ -494,18 +996,8 @@ impl Vocab {
+         m: &mut Meter,
+     ) -> Result<(), Error> {
+         let Part { ty, align, .. } = part;
+-        let at = Value::Const(self.index(parts, part.at, m)?);
+-        let mut place = |base: Value, ptr: TypeId, m: &mut Meter| {
+-            let kind = InstKind::Gep {
+-                src_ty: self.byte,
+-                base,
+-                indices: Box::new([at]),
+-                inbounds: true,
+-            };
+-            self.push(out, ptr, kind, m)
+-        };
+-        let ptr = place(src, from, m)?;
+-        let to = place(dst, self.thread, m)?;
++        let ptr = self.place(parts, out, (src, from), part.at, m)?;
++        let to = self.place(parts, out, (dst, self.thread), part.at, m)?;
+         let load = InstKind::Load {
+             ptr,
+             align,
+@@ -526,14 +1018,14 @@ impl Vocab {
+     }
+ }
+ 
+-/// `body` after the instructions of `out`, with `copies` in place of its arguments and `expanded`'s
+-/// parts in place of its rows' copies; and the new index of each instruction of `body`, and of its
+-/// end.
++/// `body` after the instructions of `out`, with `copies` in place of the arguments and constants
++/// they name and `expanded`'s parts in place of its rows' copies; and the new index of each
++/// instruction of `body`, and of its end.
+ fn rebuild(
+     (parts, v): (&mut ModuleParts, &Vocab),
+     body: &Body,
+     mut out: Body,
+-    copies: &[(ArgIdx, Value)],
++    copies: &BTreeMap<Value, Value>,
+     expanded: &BTreeMap<InstId, Row>,
+     m: &mut Meter,
+ ) -> Result<(Body, Vec<u32>), Error> {
+@@ -549,11 +1041,7 @@ fn rebuild(
+     new.push(u32::try_from(next).map_err(|_| invariant("instruction ids"))?);
+     let place = |x: Value| match x {
+         Value::Inst(i) => renumbered(&new, i).map(Value::Inst),
+-        Value::Arg(a) => Ok(copies
+-            .iter()
+-            .find(|(p, _)| *p == a)
+-            .map_or(x, |&(_, copy)| copy)),
+-        Value::Const(_) => Ok(x),
++        Value::Arg(_) | Value::Const(_) => Ok(copies.get(&x).copied().unwrap_or(x)),
+     };
+     for (id, inst) in body.insts.iter() {
+         if let Some(row) = expanded.get(&id) {
+diff --git a/crates/metal2vulkan/src/spirv/interp/image.rs b/crates/metal2vulkan/src/spirv/interp/image.rs
+--- a/crates/metal2vulkan/src/spirv/interp/image.rs
++++ b/crates/metal2vulkan/src/spirv/interp/image.rs
+@@ -5,8 +5,9 @@
+ //! **Samplers**. An element of a sampler array is bound as an [`Image`] of the array's slot, whose
+ //! only texel is [`NEAREST`] or [`LINEAR`]: its filter. `OpImageSample*` of such a sampler and a
+ //! single-level 2D image is modelled, clamped to the edge; the level has nothing to choose there.
+-//! Every other sampling (a depth comparison, an offset, a gather, a combined image sampler, whose
+-//! filter is not bound) is not.
++//! A combined image sampler binds no filter, so its sampling is modelled where no filter or level
++//! has a choice: in a 2D image of one texel, at a coordinate inside it. Every other sampling (a
++//! depth comparison, an offset, a gather) is not.
+ //!
+ //! **Sparse residency**. An image may leave texels unmapped ([`Image::unmapped`]), as a sparse
+ //! image with unbound memory does. `OpImageSparseFetch` and `OpImageSparseRead` return the struct
+@@ -274,19 +275,35 @@ pub(super) fn sample(p: &Prog<'_>, l: &Lane, sh: &mut Shared, inst: &Inst) -> IR
+         return Err(malformed("not a sampling"));
+     };
+     let unmodelled = || Unmodelled::Opcode(form.to_spirv()).err();
++    let c: Vec<f32> = l
++        .get(p, *coord)?
++        .comps()?
++        .iter()
++        .map(|x| f32::from_bits(*x as u32))
++        .collect();
+     let pair = l.get(p, *sampled_image)?;
++    if let Val::P(combined) = &pair {
++        let Root::Image(k) = combined.root else {
++            return Err(malformed("a combined image sampler of no image"));
++        };
++        let plain = !(form.proj || form.dref || form.sparse)
++            && ops.const_offset.is_none()
++            && ops.offset.is_none()
++            && c.len() == 2
++            && c.iter().all(|x| (0.0..1.0).contains(x));
++        let image = bound(sh, k)?;
++        let one = (image.levels, image.layers, image.samples, image.extent) == (1, 1, 1, [1; 3]);
++        return match image.texels.as_slice() {
++            [t] if plain && one => Ok(Val::from_comps(t.iter().map(|x| u64::from(*x)).collect())),
++            _ => Err(unmodelled()),
++        };
++    }
+     let [Val::P(image), Val::P(sampler)] = pair.parts().map_err(|_| unmodelled())? else {
+         return Err(unmodelled());
+     };
+     let (Root::Image(k), Root::Image(s)) = (image.root, sampler.root) else {
+         return Err(malformed("a sampled image of no image or sampler"));
+     };
+-    let c: Vec<f32> = l
+-        .get(p, *coord)?
+-        .comps()?
+-        .iter()
+-        .map(|x| f32::from_bits(*x as u32))
+-        .collect();
+     let linear = match bound(sh, s)?.texels.as_slice() {
+         [NEAREST] => false,
+         [LINEAR] => true,

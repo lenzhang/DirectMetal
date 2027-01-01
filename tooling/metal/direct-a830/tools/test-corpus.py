@@ -113,6 +113,8 @@ with tempfile.TemporaryDirectory() as temporary:
     thin = table("good", "thin")
     require([row.split("\t")[0] for row in thin] == sorted(names), "one row per function", thin)
     require(any("\tOK\t" in row and "hash=" in row for row in thin), "statistics", thin)
+    atlas = [row for row in thin if row.startswith("atlas_")]
+    require(len(atlas) == 8 and all("\tOK\t" in row for row in atlas), "samplers and corners in constant tables", atlas)
     require(table("good", "fat") == thin and table("good", "fat64") == thin, "a universal file is its newest AIR slice")
 
     offset, = struct.unpack_from("<Q", library, 24)
