@@ -469,6 +469,13 @@ int piano_render_pipeline_create_with_stencil(piano_render_engine* engine, const
 
 void piano_render_pipeline_destroy(piano_render_pipeline* pipeline) { delete pipeline; }
 
+void piano_render_pipeline_imageblock(const piano_render_pipeline* pipeline, uint32_t* bytes, uint32_t* alignment)
+{
+    const auto cell = pipeline->value.imageblock();
+    *bytes = cell.bytes;
+    *alignment = std::max(cell.alignment, 1u);
+}
+
 int piano_render_begin(const piano_render_pass_desc* raw, piano_render_encoder** out)
 {
     return create(out, [&] {

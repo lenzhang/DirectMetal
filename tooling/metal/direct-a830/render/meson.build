@@ -130,6 +130,8 @@ foreach scenario : ['eager-submit-retirement', 'eager-pool-retirement', 'retired
 endforeach
 test('direct-render-framebuffer-fetch', render_tests, args : ['framebuffer-fetch', render_metal, render_air, scanout_air],
   env : render_env, suite : 'piano-direct-render')
+test('direct-render-fragment-imageblock', render_tests, args : ['fragment-imageblock', render_metal, render_air, scanout_air],
+  env : render_env, suite : ['piano-direct-a830', 'piano-direct-render'])
 test('direct-render-mapped-surface', render_tests, args : ['mapped-surface', render_metal, render_air, scanout_air],
   env : render_env, suite : ['piano-direct-a830', 'piano-direct-render'])
 test('direct-render-texture-transfer', render_tests, args : ['texture-transfer', render_metal, render_air, scanout_air],

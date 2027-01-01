@@ -315,6 +315,12 @@ struct FragmentEffects {
     bool early_fragment_tests;
 };
 
+// The cell of the pass's imageblock that a fragment function's [[imageblock_data]] views reach (gfx_air_stage); no bytes:
+// the function has none.
+struct ImageblockCell {
+    uint32_t bytes = 0, alignment = 0;
+};
+
 class DirectGraphicsPipeline {
 public:
     static DirectGraphicsPipeline compile(ShaderSource vertex, ShaderSource fragment,
@@ -365,6 +371,7 @@ public:
     // may store through (inspect_draw's writer test before any binding exists).
     bool may_store(Program program) const;
     uint32_t input_attachment_mask() const;
+    ImageblockCell imageblock() const;
 
     // Returns pipeline state for the caller's binning_ib or draw_ib. Append
     // fetch state and the draw command in the same IB. The selected pass must

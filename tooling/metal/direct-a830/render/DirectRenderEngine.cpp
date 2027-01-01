@@ -1261,7 +1261,9 @@ rop::RopState rop_state(const Draw& draw, const RenderPass& pass, const Pipeline
     }
     for (unsigned i = 0; i < pass.colors.size(); ++i) {
         const auto format = pass.colors[i] ? pass.colors[i]->format : rop::PixelFormat::Invalid;
-        if (!(pass.unused_colors & (1u << i)) && rop::to_metal(format) != pipeline.formats.color_formats[i])
+        if ((pass.imageblock_colors & (1u << i)) && !pipeline.formats.color_formats[i])
+            state.blend.attachments[i] = {.write_mask = 0};
+        else if (!(pass.unused_colors & (1u << i)) && rop::to_metal(format) != pipeline.formats.color_formats[i])
             throw std::invalid_argument("render pipeline color format differs from the pass");
         if (pass.colors[i]) {
             state.color_formats[i] = format;
@@ -3468,6 +3470,23 @@ bool needs_gmem(const RenderPass& pass)
     return false;
 }
 
+// Gives `pass` the memoryless colours that hold the words of an imageblock cell of `bytes` bytes (gfx_imageblock_format),
+// for a draw whose fragment function has [[imageblock_data]]. They are zero as the pass begins, as Apple's GPU has them
+// (Metal leaves them undefined), and end with it. A split pass keeps the ones it has.
+void attach_imageblock(RenderPass& pass, uint32_t bytes)
+{
+    for (unsigned i = 0; i < pass.colors.size(); ++i) {
+        const auto format = gfx_imageblock_format(bytes, i);
+        const auto slot = unsigned(pass.colors.size()) - 1 - i;
+        if (!format)
+            return;
+        if (pass.colors[slot])
+            continue; // rop_state() refuses the draw if this is not its format
+        pass.colors[slot] = Attachment{.format = rop::from_metal(format), .load = tiler::LoadAction::Clear};
+        pass.imageblock_colors |= uint8_t(1u << slot);
+    }
+}
+
 // A memoryless colour holds nothing before or after its pass. Where no draw writes or reads it, the pass is
 // the same pass without it: no tile memory, no scratch backing, no say in the mode. (Core Animation attaches
 // two of them to every pass, for the few draws that need them.) Behavior reference:
@@ -5129,6 +5148,13 @@ const gfx::PatchInfo* RenderPipeline::patch() const
     return pipeline_->shaders->patch();
 }
 
+gfx::ImageblockCell RenderPipeline::imageblock() const
+{
+    if (!pipeline_)
+        throw std::invalid_argument("empty render pipeline");
+    return pipeline_->shaders->imageblock();
+}
+
 const gfx::Linkage& RenderPipeline::linkage(gfx::Pass pass) const
 {
     if (!pipeline_)
@@ -5556,7 +5582,8 @@ bool DirectRenderEngine::merge(RenderEncoder& into, RenderEncoder& next)
     const auto draws = next.draws();
     if (!next.visibility_queries_.empty() || (!draws.empty() && draws.front().barrier_before_scope) ||
         std::ranges::any_of(draws, [&](const Draw& draw) {
-            return may_store(draw.pipeline.pipeline_) || binds_attachment(into.pass_, draw, true);
+            return may_store(draw.pipeline.pipeline_) || draw.pipeline.pipeline_->shaders->imageblock().bytes ||
+                binds_attachment(into.pass_, draw, true);
         })) {
         merge_refused_draws.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -5617,6 +5644,8 @@ bool DirectRenderEngine::writes(const RenderEncoder& encoder, const RenderBuffer
 RenderEncoder DirectRenderEngine::split(RenderEncoder& encoder)
 {
     auto& rest = encoder.pass_;
+    for (const auto& draw : encoder.draws())
+        attach_imageblock(rest, draw.pipeline.pipeline_->shaders->imageblock().bytes);
     const auto attachments = surfaces(rest);
     if (std::ranges::any_of(attachments, [](const auto* a) { return a && !a->backing.storage.buffer; })) {
         const fd_dev_id id{.chip_id = device_->memory->gpu.chip_id};
@@ -5922,6 +5951,13 @@ RenderPipeline DirectRenderEngine::create_render_pipeline(const PipelineDescript
     };
     auto compiled = cached_pipeline(*device_, digest, false, compile, std::move(archived));
     check_second_source(descriptor, *compiled.pipeline, formats.extended);
+    // Its imageblock's words are written as they are (gfx_air_stage.imageblock_bytes).
+    for (unsigned i = 0; i < formats.color_formats.size(); ++i)
+        if (const auto format = gfx_imageblock_format(compiled.pipeline->imageblock().bytes, i)) {
+            const auto slot = formats.color_formats.size() - 1 - i;
+            formats.color_formats[slot] = format;
+            blend.attachments[slot] = {};
+        }
     // Apple's GL renderer captures transform feedback with such a pipeline and then a kernel of its own, whose
     // stage input this device does not have. Refused here, it does the whole capture on the CPU (16 of 16
     // vertices on the tablet, none with only this half on the GPU).
@@ -6774,6 +6810,8 @@ RenderCommands DirectRenderEngine::encode_pass(const RenderEncoder& input, bool 
         }
     }
     auto pass = input.pass();
+    for (const auto& draw : input_draws)
+        attach_imageblock(pass, commands.pipeline(draw.pipeline).shaders->imageblock().bytes);
     commands.width = pass.width;
     commands.height = pass.height;
     auto native = native_pass(pass);

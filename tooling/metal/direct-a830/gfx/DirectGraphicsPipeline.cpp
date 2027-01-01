@@ -53,6 +53,7 @@ struct Stage {
                 .negative_one_to_one = negative_one_to_one, .patch_type = patch_type,
                 .control_points = control_points, .push_base = push_base,
                 .tail_buffers = tail_buffers,
+                .imageblock_bytes = imageblock_bytes, .imageblock_alignment = imageblock_alignment,
                 .extended = {extended[0], extended[1], extended[2], extended[3],
                              extended[4], extended[5], extended[6], extended[7]},
                 .export_flags = export_flags};
@@ -71,6 +72,7 @@ struct Stage {
     uint32_t negative_one_to_one = 0;
     uint32_t patch_type = 0, control_points = 0, push_base = 0, tail_buffers = 0;
     uint32_t float_attributes = 0;
+    uint32_t imageblock_bytes = 0, imageblock_alignment = 0;
     std::array<gfx_extended_output, GFX_COLOR_SLOTS> extended{};
     uint32_t export_flags = 0;
 };
@@ -879,6 +881,8 @@ struct DirectGraphicsPipeline::Impl {
                 stage.push_base = air.push_base;
                 stage.tail_buffers = air.tail_buffers;
                 stage.float_attributes = air.float_attributes;
+                stage.imageblock_bytes = air.imageblock_bytes;
+                stage.imageblock_alignment = air.imageblock_alignment;
                 std::ranges::copy(air.extended, stage.extended.begin());
                 stage.export_flags = air.export_flags;
                 stage.slots = stage_slots(stage);
@@ -1244,6 +1248,12 @@ bool DirectGraphicsPipeline::may_store(Program program) const
 }
 
 uint32_t DirectGraphicsPipeline::input_attachment_mask() const { return impl_->input_attachments; }
+
+ImageblockCell DirectGraphicsPipeline::imageblock() const
+{
+    const auto& stage = (*impl_->stages)[GFX_FRAGMENT];
+    return {stage.imageblock_bytes, stage.imageblock_alignment};
+}
 
 void DirectGraphicsPipeline::trace_vertex_bindings(std::span<const GpuRange> buffers) const
 {

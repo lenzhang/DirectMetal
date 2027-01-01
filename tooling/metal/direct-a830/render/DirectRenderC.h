@@ -290,6 +290,9 @@ void piano_render_buffer_destroy(piano_render_buffer*);
 int piano_render_pipeline_create(piano_render_engine*, const struct piano_render_pipeline_desc*,
                                  piano_render_pipeline** out);
 void piano_render_pipeline_destroy(piano_render_pipeline*);
+/* The bytes and the alignment of the record of tile memory (explicit imageblock) that the fragment function names; no
+   bytes when it names none. */
+void piano_render_pipeline_imageblock(const piano_render_pipeline*, uint32_t* bytes, uint32_t* alignment);
 int piano_render_begin(const struct piano_render_pass_desc*, piano_render_encoder** out);
 void piano_render_encoder_destroy(piano_render_encoder*);
 int piano_render_set_pipeline(piano_render_encoder*, const piano_render_pipeline*);

@@ -1,0 +1,1129 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0096, the
+# standalone stage and the raster order group patch of nam-ssbo-range.
+# Piano modification: an explicit imageblock of a fragment function becomes a translation on a device that orders color
+# attachment access and has no pixel interlock (UniXNU issue #44: what Maps uses on an Apple1 device).
+#  - `ImageblockMechanism::ColorAttachments`: words 4 * i on of the cell are the channels of color attachment 7 - i, in an
+#    R32Uint, RG32Uint or RGBA32Uint format (`pipeline::imageblock_attachments`). The pass's owner attaches them, zeroed.
+#  - The entry reads the input view through the ordered input attachments, and the return writes the output view as color
+#    outputs, after a read of what the view leaves alone.
+#  - The link adds the attachments to the pipeline's formats, writes of the pipeline's blend state off, and refuses a
+#    pipeline whose own colors or views reach them.
+# A device with an interlock keeps the storage image.
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index f6750c0..f453ce8 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -1378,7 +1378,7 @@ codec_enum! {
+     LinkedUseGap { EndlessLoop, StackMemory, GatedOffMeshBuiltin, UnmeasuredColorWrite }
+     SlotWritability { Never, Maybe, Unknown(f0) }
+     SlotWriteGap { UnresolvedIndex, UnmeasuredPayloadStage, MemberRole }
+-    ImageblockMechanism { StorageImageInterlock }
++    ImageblockMechanism { StorageImageInterlock, ColorAttachments }
+     StorageAttachmentView { Attachment, SamplePlanes { layers } }
+     StandInView { Image, SamplePlanes { layers } }
+     PrecisionNote {
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index b9b9065..ba381b3 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -383,7 +383,7 @@ pub(super) fn declare(
+ 
+ /// The input attachment of color `color`, of `float` texels or (not `float`) `uint` ones,
+ /// multisampled for a per-sample function.
+-fn input_attachment(
++pub(super) fn input_attachment(
+     mb: &mut ModuleBuilder,
+     color: u32,
+     float: bool,
+diff --git a/crates/metal2vulkan/src/lower/fragment/imageblock.rs b/crates/metal2vulkan/src/lower/fragment/imageblock.rs
+index 4a7e81e..3b636b2 100644
+--- a/crates/metal2vulkan/src/lower/fragment/imageblock.rs
++++ b/crates/metal2vulkan/src/lower/fragment/imageblock.rs
+@@ -29,6 +29,14 @@
+ //! model: `sync::memory_model`) makes each critical section's writes visible to the next one. That
+ //! is Metal's raster order group ordering, and more (groups only relax it).
+ //!
++//! **On a device that orders framebuffer fetch by its input attachments**
++//! (`ImageblockMechanism::ColorAttachments`, [`in_attachments`]) the cell is color attachments past
++//! the pipeline's own, `pipeline::imageblock_attachments`: [`emit_entry`] reads the words of the
++//! input view through their input attachments, as a `[[color(n)]]` input is read, and
++//! [`emit_return`] returns the output view's as their color outputs, over the words read where the
++//! views leave some of an attachment's bits alone. The fixed function orders, tests and drops the
++//! write with the fragment's colors, so nothing that follows about the storage image applies.
++//!
+ //! A discarded fragment writes nothing: a demoted invocation's image writes have no effect, a
+ //! terminate-form discard returns before the write, and a predicated one skips the write
+ //! (`discarded`). Nor does a fragment whose returned `[[sample_mask]]` does not cover its one
+@@ -64,18 +72,19 @@ use crate::air::abi::{ImageblockArg, ImageblockKind, Member, OutputRole, StructI
+ use crate::air::container::Hash256;
+ use crate::air::ir::{ArgIdx, Type, TypeId as AirTypeId, Value};
+ use crate::device::requirements::VkFeature;
+-use crate::device::DriverWorkaround;
++use crate::device::{DeviceProfile, DriverWorkaround};
+ use crate::error::{Capability, Error, Feature, Unsupported};
+ use crate::lower::emit::EmitCx;
+ use crate::lower::select::SelectCx;
+-use crate::lower::stage_io::{self, Returned};
++use crate::lower::stage_io::{self, Link, Returned};
+ use crate::lower::sync::memory_model;
+ use crate::memory::leaf::{self, k32, Coherence, Leaf, WordMem};
+ use crate::pipeline::facts::RuntimeFact;
++use crate::pipeline::graphics::imageblock_attachments;
+ use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage, SyntheticBinding};
+ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+-use crate::spirv::error::BResult;
++use crate::spirv::error::{BResult, BuildError, Dangling};
+ use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
+ use crate::spirv::ir::{
+     BinOp, ConvOp, Dim, ImageOperands, ImageType, ImageUsage, MemAccess, StorageClass,
+@@ -86,10 +95,19 @@ fn not_implemented() -> Error {
+     Unsupported::not_implemented(Feature::Imageblocks).into()
+ }
+ 
++/// Whether `p` holds imageblocks in color attachments: it orders framebuffer fetch through
++/// rasterization-order input attachments, and has no pixel interlock.
++pub(crate) fn in_attachments(p: &DeviceProfile) -> bool {
++    !p.fields().fragment.pixel_interlock && super::fetch::inputs_order(p)
++}
++
+ /// The device capabilities a function that reads (and, when `writes`, writes) the imageblock
+ /// needs: the ordered pixel interlock, and stores in the fragment stage for a write. A missing
+ /// one refuses the function naming every missing one.
+ fn require(cx: &SelectCx<'_>, writes: bool) -> Result<(), Error> {
++    if in_attachments(cx.profile) {
++        return Ok(());
++    }
+     let f = cx.profile.fields();
+     let mut missing = Vec::new();
+     if !f.fragment.pixel_interlock {
+@@ -154,8 +172,26 @@ pub struct ImageblockPlan {
+     /// before its write as each one's plan chooses, on a driver that would drop its writes under
+     /// early tests ([`plan_tests`]).
+     pub late_tests: bool,
++    /// The color attachments that hold the cell, in the order of its words; empty where the
++    /// storage image does ([`in_attachments`]).
++    pub attachments: Vec<CellAttachment>,
++}
++
++/// A color attachment that holds words of the cell: those from `4 * its place` on, by channel.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct CellAttachment {
++    pub color: u32,
++    /// The function reads it: its input view does, or its output view leaves some of its bits.
++    pub read: bool,
++    /// The color output the output view's words are stored to.
++    pub output: Option<Link>,
+ }
+ 
++/// An upper estimate of the words one attachment of the cell adds to the module and its one read.
++const ATTACHMENT_WORDS: u64 = 96;
++/// An upper estimate of the words one attachment's color output adds at each return.
++const ATTACHMENT_RETURN_WORDS: u64 = 48;
++
+ /// An upper estimate of the words one view's members add (each leaf read or written, and a
+ /// sub-word write's read).
+ fn view_words(v: Option<&(u32, View)>) -> u64 {
+@@ -175,7 +211,10 @@ impl ImageblockPlan {
+         } else {
+             0
+         };
+-        (64 + view_words(self.input.as_ref())).saturating_add(rets.saturating_mul(at_return))
++        let held = self.attachments.len() as u64;
++        (64 + view_words(self.input.as_ref()))
++            .saturating_add(held * ATTACHMENT_WORDS)
++            .saturating_add(rets.saturating_mul(at_return + held * ATTACHMENT_RETURN_WORDS))
+     }
+ }
+ 
+@@ -404,10 +443,19 @@ fn reach(cx: &mut SelectCx<'_>, cell: Reached) -> Result<(), Error> {
+         return Err(cx.invariant("a fragment imageblock outside a fragment function"));
+     }
+     let known = cx.families.fragment.imageblock.is_some();
+-    let coord = stage_io::frag_coord(cx);
++    // In color attachments, each run of a multisampled pipeline reaches its sample's through the
++    // fixed function.
++    let attached = in_attachments(cx.profile);
++    let coord = match attached {
++        true => 0,
++        false => stage_io::frag_coord(cx),
++    };
+     // Metal keeps a multisampled pass's imageblock per sample, and runs a function that reaches
+     // it once per covered sample, each run its own sample's cell (measured on the M3 Max).
+-    let sample = if cx.inputs.multisampled {
++    let sample = if attached {
++        super::fetch::plan_sample(cx)?;
++        None
++    } else if cx.inputs.multisampled {
+         if !cx.profile.fields().fragment.sample_rate_shading {
+             return Err(Unsupported::needs(
+                 Feature::Imageblocks,
+@@ -432,7 +480,7 @@ fn reach(cx: &mut SelectCx<'_>, cell: Reached) -> Result<(), Error> {
+     ib.words = ib.words.max(cell.data_size.div_ceil(4));
+     ib.data_size = ib.data_size.max(cell.data_size);
+     ib.alignment = ib.alignment.max(cell.alignment);
+-    if !known {
++    if !known && !attached {
+         cx.descriptors.storage_images = cx.descriptors.storage_images.saturating_add(1);
+     }
+     Ok(())
+@@ -487,6 +535,9 @@ pub fn select_output(
+         return Err(not_implemented());
+     }
+     plan.output = Some((field, view));
++    if in_attachments(cx.profile) {
++        return Ok(());
++    }
+     let early = plan_tests(cx)?;
+     if let Some(plan) = cx.families.fragment.imageblock.as_mut() {
+         plan.early_tests = early;
+@@ -598,6 +649,54 @@ fn invariant_error(detail: &str) -> Error {
+     ))
+ }
+ 
++/// Plan the color attachments that hold the cell ([`in_attachments`]), once the views are planned
++/// and before the stage interface is complete: the input attachment of each one read, and the
++/// output of each one written.
++pub(crate) fn plan_attachments(cx: &mut SelectCx<'_>) -> Result<(), Error> {
++    let Some(plan) = &cx.families.fragment.imageblock else {
++        return Ok(());
++    };
++    if !in_attachments(cx.profile) {
++        return Ok(());
++    }
++    // More than the attachments of a pass hold.
++    if plan.words > 4 * cx.profile.fields().limits.max_color_attachments.min(8) {
++        return Err(not_implemented());
++    }
++    let (input, output) = (plan.input.is_some(), plan.output.is_some());
++    let mut written = vec![0u32; plan.words as usize];
++    for m in plan.output.iter().flat_map(|(_, v)| &v.members) {
++        for byte in m.offset..m.offset + m.leaf.bytes {
++            if let Some(w) = written.get_mut(byte as usize / 4) {
++                *w |= 1 << (byte % 4);
++            }
++        }
++    }
++    let mut attachments = Vec::new();
++    for (i, (color, _)) in imageblock_attachments(plan.words).enumerate() {
++        let whole = written.iter().skip(4 * i).take(4).all(|w| *w == 0xf);
++        attachments.push(CellAttachment {
++            color,
++            read: input || (output && !whole),
++            output: None,
++        });
++    }
++    for a in &mut attachments {
++        if a.read {
++            cx.descriptors.input_attachments = cx.descriptors.input_attachments.saturating_add(1);
++            cx.facts
++                .insert(RuntimeFact::FramebufferFetch { color: a.color });
++        }
++        if output {
++            a.output = Some(stage_io::word_output(cx, a.color)?);
++        }
++    }
++    if let Some(plan) = cx.families.fragment.imageblock.as_mut() {
++        plan.attachments = attachments;
++    }
++    Ok(())
++}
++
+ /// Complete the imageblock plan once the function is selected: its fact.
+ pub(super) fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     // A sample mask the function returns that does not cover the invocation's sample drops its
+@@ -634,7 +733,7 @@ pub(super) fn declare(
+     mb: &mut ModuleBuilder,
+     plan: Option<&ImageblockPlan>,
+ ) -> BResult<Option<GlobalId>> {
+-    if plan.is_none() {
++    if plan.is_none_or(|p| !p.attachments.is_empty()) {
+         return Ok(None);
+     }
+     let sampled_type = mb.ty(SType::Int {
+@@ -774,16 +873,138 @@ impl WordMem for Cell {
+         bits: SValue,
+     ) -> BResult<()> {
+         let old = self.read(fb, word)?;
+-        let keep = match leaf::known(fb, mask)? {
+-            Some(m) => k32(fb, !m)?,
+-            None => fb.unary(UnOp::Not, mask)?,
++        let new = replaced(fb, old, mask, bits)?;
++        self.write(fb, word, new)
++    }
++}
++
++/// The cell of the invocation's pixel (and sample) as the words its color attachments hold. Every
++/// access is at a constant word.
++struct Words(Vec<SValue>);
++
++impl Words {
++    /// The words of the attachments the function reads; zero for the others', which it writes
++    /// whole.
++    fn read_all(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<Words> {
++        let Some(plan) = &cx.plan.families.fragment.imageblock else {
++            return Err(cx.fail("an imageblock access without its plan"));
+         };
+-        let kept = fb.binary(BinOp::BitwiseAnd, old, keep)?;
+-        let new = fb.binary(BinOp::BitwiseOr, kept, bits)?;
++        let (count, attachments) = (plan.words as usize, plan.attachments.clone());
++        let zero = k32(fb, 0)?;
++        let mut words = vec![zero; count];
++        for (a, held) in attachments.iter().zip(words.chunks_mut(4)) {
++            if a.read {
++                let texel = super::color::input_texel(cx, fb, a.color)?;
++                for (channel, word) in held.iter_mut().enumerate() {
++                    *word = fb.composite_extract(texel, &[channel as u32])?;
++                }
++            }
++        }
++        Ok(Words(words))
++    }
++
++    fn at(&mut self, fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<&mut SValue> {
++        let at = leaf::known(fb, word)?;
++        at.and_then(|w| self.0.get_mut(w as usize))
++            .ok_or(BuildError::Dangling(Dangling::Value(word)))
++    }
++}
++
++impl WordMem for Words {
++    fn read(&mut self, fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
++        self.at(fb, word).copied()
++    }
++
++    fn write(&mut self, fb: &mut FunctionBuilder<'_>, word: SValue, value: SValue) -> BResult<()> {
++        *self.at(fb, word)? = value;
++        Ok(())
++    }
++
++    fn write_bits(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        word: SValue,
++        mask: SValue,
++        bits: SValue,
++    ) -> BResult<()> {
++        let old = self.read(fb, word)?;
++        let new = replaced(fb, old, mask, bits)?;
+         self.write(fb, word, new)
+     }
+ }
+ 
++/// Word `old` with its bits of `mask` replaced by `bits`.
++fn replaced(
++    fb: &mut FunctionBuilder<'_>,
++    old: SValue,
++    mask: SValue,
++    bits: SValue,
++) -> BResult<SValue> {
++    let keep = match leaf::known(fb, mask)? {
++        Some(m) => k32(fb, !m)?,
++        None => fb.unary(UnOp::Not, mask)?,
++    };
++    let kept = fb.binary(BinOp::BitwiseAnd, old, keep)?;
++    fb.binary(BinOp::BitwiseOr, kept, bits)
++}
++
++/// The members of `view` read from `cell`, by field.
++fn load_members(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    cell: &mut impl WordMem,
++    view: &View,
++) -> BResult<Vec<SValue>> {
++    let mut parts = vec![None; view.members.len()];
++    for m in &view.members {
++        let off = k32(fb, m.offset)?;
++        let x = leaf::load(fb, cell, &m.leaf, off)?;
++        match parts.get_mut(m.field as usize) {
++            Some(slot) => *slot = Some(x),
++            None => return Err(cx.fail("an imageblock member past its struct")),
++        }
++    }
++    parts
++        .into_iter()
++        .collect::<Option<_>>()
++        .ok_or_else(|| cx.fail("an imageblock field without a member"))
++}
++
++/// Store output view `view` of values `values` to the cell's color attachments. Each store is a
++/// color output's: a discard, a test or a sample mask that drops the fragment drops it.
++fn store_attachments(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    view: &View,
++    values: Vec<SValue>,
++) -> BResult<()> {
++    let mut cell = Words::read_all(cx, fb)?;
++    for (m, x) in view.members.iter().zip(values) {
++        let off = k32(fb, m.offset)?;
++        leaf::store(fb, &mut cell, &m.leaf, off, x)?;
++    }
++    let attachments = match &cx.plan.families.fragment.imageblock {
++        Some(plan) => plan.attachments.clone(),
++        None => Vec::new(),
++    };
++    let u32_ = fb.module().ty(SType::Int {
++        width: 32,
++        signed: false,
++    })?;
++    let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
++    let zero = k32(fb, 0)?;
++    for (a, held) in attachments.iter().zip(cell.0.chunks(4)) {
++        let Some(link) = &a.output else {
++            return Err(cx.fail("an imageblock attachment without its output"));
++        };
++        let mut channels = [zero; 4];
++        channels[..held.len()].copy_from_slice(held);
++        let texel = fb.composite_construct(uvec4, &channels)?;
++        stage_io::store_output(cx, fb, link, texel)?;
++    }
++    Ok(())
++}
++
+ /// Read the input view, in the function's first block, and hold it for every use: Metal's input
+ /// is the cell's value when the fragment's critical section begins.
+ pub(super) fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+@@ -800,20 +1021,13 @@ pub(super) fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
+     let Some(v) = cx.plan.values.id(Value::Arg(ArgIdx::new(param))) else {
+         return Err(cx.fail(format!("imageblock parameter {param} is out of range")));
+     };
+-    let mut cell = Cell::of_pixel(cx, fb)?;
+-    let mut parts = vec![None; view.members.len()];
+-    for m in &view.members {
+-        let off = k32(fb, m.offset)?;
+-        let x = leaf::load(fb, &mut cell, &m.leaf, off)?;
+-        match parts.get_mut(m.field as usize) {
+-            Some(slot) => *slot = Some(x),
+-            None => return Err(cx.fail("an imageblock member past its struct")),
+-        }
+-    }
+-    let parts: Vec<SValue> = parts
+-        .into_iter()
+-        .collect::<Option<_>>()
+-        .ok_or_else(|| cx.fail("an imageblock field without a member"))?;
++    let parts = if attached(cx) {
++        let mut cell = Words::read_all(cx, fb)?;
++        load_members(cx, fb, &mut cell, &view)?
++    } else {
++        let mut cell = Cell::of_pixel(cx, fb)?;
++        load_members(cx, fb, &mut cell, &view)?
++    };
+     let Some(ty) = crate::lower::arith::spirv_type(fb.module(), &view.ty)? else {
+         return Err(cx.fail("an imageblock view without a lowered type"));
+     };
+@@ -822,6 +1036,12 @@ pub(super) fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
+     Ok(())
+ }
+ 
++/// Whether the planned cell is in color attachments.
++fn attached(cx: &EmitCx<'_>) -> bool {
++    let plan = cx.plan.families.fragment.imageblock.as_ref();
++    plan.is_some_and(|p| !p.attachments.is_empty())
++}
++
+ /// Write the output view of returned value `v` (in the entry's returned shape) at the return,
+ /// unless a predicated discard set `discarded` or the returned sample mask does not cover the
+ /// pixel's one sample (bit 0: the fragment is dropped, and its write with it).
+@@ -874,6 +1094,9 @@ pub(super) fn emit_return(
+     for m in &view.members {
+         values.push(fb.composite_extract(x, &[m.field])?);
+     }
++    if attached(cx) {
++        return store_attachments(cx, fb, &view, values);
++    }
+     let cell = Cell::of_pixel(cx, fb)?;
+     let write = move |fb: &mut FunctionBuilder<'_>, cell: &mut Cell| -> BResult<()> {
+         for (m, x) in view.members.iter().zip(values) {
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index b9bf801..b8de485 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -108,6 +108,9 @@ pub use fetch::{
+     select_output as select_storage_output, select_second_output as select_storage_second_output,
+     StorageColor,
+ };
++pub(crate) use imageblock::{
++    in_attachments as imageblock_in_attachments, plan_attachments as plan_imageblock_attachments,
++};
+ pub use imageblock::{select_output as select_imageblock_output, ImageblockPlan};
+ pub(crate) use input_blend::texel as input_blend_texel;
+ pub use input_blend::{select_second_output as select_input_second_output, InputBlend};
+@@ -339,16 +342,14 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
+     imageblock::finish(cx)?;
+     fetch::finish(cx)?;
+     stencil::finish(cx)?;
+-    // An imageblock, an attachment in the storage form, and the shadow of a shader-side stencil
++    let ordered_attachments = imageblock::in_attachments(cx.profile);
++    let stored_imageblock = cx.families.fragment.imageblock.is_some() && !ordered_attachments;
++    // An imageblock's storage image, an attachment in the storage form, and the shadow of a shader-side stencil
+     // are read and written inside the critical section whether or not the function names a
+     // raster order group.
+     let shadow = cx.families.fragment.stencil.is_some();
+     let storage = !cx.families.fragment.fetch.is_empty() || shadow;
+-    let ordered_attachments =
+-        !cx.profile.fields().fragment.pixel_interlock && fetch::inputs_order(cx.profile);
+-    let interlock = if rog::declared(cx.entry, ordered_attachments)
+-        || cx.families.fragment.imageblock.is_some()
+-        || storage
++    let interlock = if rog::declared(cx.entry, ordered_attachments) || stored_imageblock || storage
+     {
+         Some(rog::mode(cx)?)
+     } else {
+@@ -509,6 +510,14 @@ pub fn declare(
+                 .insert(color, fetch::declare_shadow(mb, color)?);
+         }
+     }
++    for a in fp.imageblock.iter().flat_map(|p| &p.attachments) {
++        if a.read {
++            d.attachments.insert(
++                a.color,
++                color::input_attachment(mb, a.color, false, fp.fetch_sample.is_some())?,
++            );
++        }
++    }
+     d.imageblock = imageblock::declare(mb, fp.imageblock.as_ref())?;
+     d.shadow_stencil = stencil::declare(mb, fp.stencil.as_ref())?;
+     d.depth_stand_in = depth_test::declare(mb, fp.depth_test.as_ref())?;
+@@ -754,7 +763,14 @@ pub fn param_value(
+         .iter()
+         .find(|c| c.param == b.param)
+         .copied();
+-    if let Some(form) = cx.plan.families.fragment.absent_colors.get(&b.param).copied() {
++    if let Some(form) = cx
++        .plan
++        .families
++        .fragment
++        .absent_colors
++        .get(&b.param)
++        .copied()
++    {
+         return match crate::lower::arith::legal::zero(&form.demote()) {
+             Some(k) => match crate::lower::arith::legal::materialize(fb, &k)? {
+                 Some(x) => Ok(x),
+diff --git a/crates/metal2vulkan/src/lower/fragment/rog.rs b/crates/metal2vulkan/src/lower/fragment/rog.rs
+index b44e6a7..36238d9 100644
+--- a/crates/metal2vulkan/src/lower/fragment/rog.rs
++++ b/crates/metal2vulkan/src/lower/fragment/rog.rs
+@@ -28,9 +28,10 @@
+ //! compiles on every device, the ones without an interlock included.
+ //!
+ //! **Ordered color input attachments**. Where the device has rasterization-order color
+-//! attachment access but lacks pixel interlock, fragment groups limited to color attachments
+-//! use the pipeline's ordered input attachments and color outputs. Storage resources and
+-//! imageblocks still need an interlock.
++//! attachment access but lacks pixel interlock, fragment groups limited to color attachments and
++//! imageblocks, which color attachments hold there (`imageblock::in_attachments`), use the
++//! pipeline's ordered input attachments and color outputs. Storage resources still need an
++//! interlock.
+ //!
+ //! **Mode** ([`mode`]). `PixelInterlockOrderedEXT` where the profile has
+ //! `fragmentShaderPixelInterlock`: it orders every invocation covering the pixel, which covers
+@@ -104,12 +105,15 @@ pub(super) fn declared(e: &Entry, ordered_attachments: bool) -> bool {
+     if params || (outputs && !ordered_attachments) {
+         return true;
+     }
++    // An imageblock in color attachments is ordered as they are (`imageblock::in_attachments`).
++    let imageblock = |role: &ParamRole| matches!(role, ParamRole::Imageblock(_));
+     let mut stack: Vec<StructRef> =
+         e.ep.params
+             .iter()
++            .filter(|b| !(ordered_attachments && imageblock(&b.role)))
+             .flat_map(|b| role_layouts(&b.role))
+             .chain(e.ep.outputs.iter().flat_map(|o| match o.role {
+-                OutputRole::ImageblockData(ib) => [ib.layout, ib.master],
++                OutputRole::ImageblockData(ib) if !ordered_attachments => [ib.layout, ib.master],
+                 _ => [None, None],
+             }))
+             .flatten()
+diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
+index e38f52e..8175540 100644
+--- a/crates/metal2vulkan/src/lower/select.rs
++++ b/crates/metal2vulkan/src/lower/select.rs
+@@ -1571,6 +1571,7 @@ fn finish(
+     let stage = cx.stage;
+     // Each family completes its own plan and contributes its descriptors, facts, simd class,
+     // and tangled instructions before the combined checks below.
++    fragment::plan_imageblock_attachments(&mut cx)?;
+     stage_io::finish(&mut cx)?;
+     if stage == Stage::Vertex {
+         cx.families.stage_io.interface.instanced_attributes =
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index b9c4225..bd97336 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -178,7 +178,7 @@ use crate::spirv::ir::{
+ 
+ pub(crate) use plan::{
+     amplification_count_form, finish_merged, note_device_point_size, output_types,
+-    view_index_enabled,
++    view_index_enabled, word_output,
+ };
+ pub use plan::{DrawBase, Link, Place, Shape};
+ 
+@@ -2494,6 +2494,16 @@ fn io_elem(mb: &mut ModuleBuilder, numeric: IoNumeric, half: bool) -> BResult<Ty
+     }
+ }
+ 
++/// [`store`], of an output another family plans ([`word_output`]).
++pub(crate) fn store_output(
++    cx: &mut EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    link: &Link,
++    x: SValue,
++) -> BResult<()> {
++    store(cx, fb, link, x)
++}
++
+ /// Store output part `x` (in its lowered representation, which is the interface type, except a
+ /// `bool`, carried as `uint` 1 or 0, a 32-bit integer declared `int`, whose bits are stored by
+ /// `OpBitcast`, and a `half` declared 16-bit, stored by `OpFConvert` of the `f32` holding it,
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 9223451..cdea5b5 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -979,6 +979,43 @@ fn zeroed_output(
+     Ok(())
+ }
+ 
++/// Plan the output of four `uint`s to color attachment `color`, which holds words of the pass's
++/// imageblock (`fragment::imageblock`).
++pub(crate) fn word_output(cx: &mut SelectCx<'_>, color: u32) -> Result<Link, Error> {
++    let limits = &cx.profile.fields().limits;
++    if color >= limits.max_fragment_output_attachments {
++        return Err(limit(
++            Feature::InterfaceComponents,
++            VkLimit::MaxFragmentOutputAttachments,
++            u64::from(color) + 1,
++            limits.max_fragment_output_attachments,
++        ));
++    }
++    let held = Held::Int {
++        bits: 32,
++        container: 32,
++    };
++    let ty = IoType {
++        numeric: IoNumeric::Uint,
++        components: 4,
++        source_bits: 32,
++    };
++    let key = VaryingKey::color(color, 0);
++    let sp = &mut cx.families.stage_io;
++    let object = user(sp, key.clone(), IoDir::Output, ty, IoDecor::default())?;
++    let role = IoRole::Color {
++        attachment: color,
++        index: 0,
++    };
++    push_var(&mut sp.interface.outputs, IoVariable { key, role, ty });
++    cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
++    Ok(Link {
++        object,
++        place: Place::Whole,
++        form: Form { held, lanes: 4 },
++    })
++}
++
+ /// Plan output `index` of a vertex function compiled under `LoweringInputs::amplification_draws`
+ /// that writes no such index: stored as the amplification's offset below its count push field
+ /// ([`AmplifiedOutput`]) where [`index_store`] stores it, to its builtin or its selected index.
+diff --git a/crates/metal2vulkan/src/pipeline/facts.rs b/crates/metal2vulkan/src/pipeline/facts.rs
+index e1e96f6..83daeec 100644
+--- a/crates/metal2vulkan/src/pipeline/facts.rs
++++ b/crates/metal2vulkan/src/pipeline/facts.rs
+@@ -127,8 +127,8 @@ pub enum RuntimeFact {
+     UniformViewAliasing { slot: SlotRef },
+     /// The fragment function reads or writes the render pass's imageblock, whose cells take
+     /// `words` 32-bit words per pixel (`air.imageblock_data_size` rounded up to a word): the
+-    /// consumer binds the pass's imageblock storage (`SyntheticBinding::Imageblock`), which
+-    /// `GraphicsState::fragment_imageblock` describes. `writes`: the function writes the
++    /// consumer binds the pass's imageblock storage (`SyntheticBinding::Imageblock`) or attaches
++    /// the color attachments that hold the cells, as `GraphicsState::fragment_imageblock` says. `writes`: the function writes the
+     /// imageblock, so the storage holds its write before the pipeline's coverage (alpha to
+     /// coverage) could drop the fragment (the depth and stencil tests run before its write: its
+     /// module declares early tests, or it states [`TestedStorageWrites`](Self::TestedStorageWrites));
+diff --git a/crates/metal2vulkan/src/pipeline/graphics.rs b/crates/metal2vulkan/src/pipeline/graphics.rs
+index 3c10569..fc0d7a4 100644
+--- a/crates/metal2vulkan/src/pipeline/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/graphics.rs
+@@ -690,6 +690,32 @@ pub enum ImageblockMechanism {
+     /// least `words` layers, keeps it in `GENERAL` layout for the whole pass, binds it to every
+     /// draw of the pass, and draws only pipelines of one `master` in the pass.
+     StorageImageInterlock,
++    /// Unsigned integer color attachments past the pipeline's own ([`imageblock_attachments`]),
++    /// on a device that orders framebuffer fetch by rasterization-order attachment access: the
++    /// fragment function reads its input view through their input attachments and returns its
++    /// output view as their color outputs, which every test, discard and sample mask keeps or
++    /// drops with the function's other colors, as Metal does. `GraphicsState` lists them among its
++    /// color attachments (a write mask of every channel where the function writes them, else none).
++    /// The consumer attaches memory of their formats to the pass, zero as it begins and dropped as
++    /// it ends, and keeps it for every draw of the pass, also one whose pipeline names none of it.
++    ColorAttachments,
++}
++
++/// The color attachments that hold an imageblock cell of `words` words under
++/// [`ImageblockMechanism::ColorAttachments`], and their formats: words `4 * i` on are the channels
++/// of attachment `7 - i`, whose format has as many channels as words are left (four for three).
++pub fn imageblock_attachments(
++    words: u32,
++) -> impl Iterator<Item = (u32, crate::metal::PixelFormat)> {
++    use crate::metal::PixelFormat as P;
++    (0..words.div_ceil(4).min(8)).map(move |i| {
++        let format = match words - 4 * i {
++            1 => P::R32Uint,
++            2 => P::RG32Uint,
++            _ => P::RGBA32Uint,
++        };
++        (7 - i, format)
++    })
+ }
+ 
+ /// One color attachment's format, write mask, and blend state.
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index 4b20b6a..4637d6c 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -502,7 +502,9 @@ fn render_state(
+ ) -> Result<GraphicsState, Error> {
+     // The imageblock's refusals first: a multisampled imageblock is the specific reason where
+     // its storage writes would also refuse the sample invocations.
+-    let ib = imageblock::fragment_imageblock(r, fragment)?;
++    let ib = imageblock::fragment_imageblock(r, fragment, p)?;
++    let attached = imageblock::with_attachments(r, ib.as_ref())?;
++    let r = attached.as_ref().unwrap_or(r);
+     // The interlocked fetch's form against this pipeline's state, before the sample invocations
+     // its storage writes would also refuse.
+     let storage = fetch::storage_attachments(r, fragment, p)?;
+diff --git a/crates/metal2vulkan/src/pipeline/link/imageblock.rs b/crates/metal2vulkan/src/pipeline/link/imageblock.rs
+index 7fc9af5..6f9ed8b 100644
+--- a/crates/metal2vulkan/src/pipeline/link/imageblock.rs
++++ b/crates/metal2vulkan/src/pipeline/link/imageblock.rs
+@@ -7,17 +7,21 @@
+ //! declares early tests, or each draw's plan checks them (`RuntimeFact::TestedStorageWrites`,
+ //! `lower::fragment::imageblock`). Link refuses:
+ //!
++//! - a pipeline with a color attachment of its own where the cell's are
++//!   (`ImageblockMechanism::ColorAttachments`), as not implemented;
+ //! - a function compiled for another sample count than the pipeline's (`NeedsInput(Multisampled)`):
+ //!   one compiled for a multisampled pipeline reaches its own sample's cell, one compiled for one
+ //!   sample the pixel's;
+ //! - as not implemented, a pipeline whose alpha to coverage can drop a fragment after the function
+-//!   wrote its imageblock: Metal drops the write with the fragment (measured on the M3 Max, at one
++//!   wrote its imageblock's storage image: Metal drops the write with the fragment (measured on the M3 Max, at one
+ //!   sample and at four), and the storage already holds it.
+ 
++use crate::device::DeviceProfile;
+ use crate::error::{Error, Feature, RuntimeInput, Unsupported};
+ use crate::library::FunctionArtifact;
++use crate::pipeline::descriptor::ColorAttachmentDescriptor;
+ use crate::pipeline::facts::RuntimeFact;
+-use crate::pipeline::graphics::{FragmentImageblock, ImageblockMechanism};
++use crate::pipeline::graphics::{imageblock_attachments, FragmentImageblock, ImageblockMechanism};
+ use crate::pipeline::link::RenderLinkInputs;
+ 
+ /// The fragment imageblock of render inputs `r` whose fragment stage is `fragment` (see the
+@@ -25,6 +29,7 @@ use crate::pipeline::link::RenderLinkInputs;
+ pub fn fragment_imageblock(
+     r: &RenderLinkInputs,
+     fragment: Option<&FunctionArtifact>,
++    p: &DeviceProfile,
+ ) -> Result<Option<FragmentImageblock>, Error> {
+     let Some(fragment) = fragment else {
+         return Ok(None);
+@@ -46,14 +51,38 @@ pub fn fragment_imageblock(
+     if fragment.interface.io.multisampled != (r.raster_sample_count > 1) {
+         return Err(Error::NeedsInput(RuntimeInput::Multisampled));
+     }
+-    if writes && r.alpha_to_coverage {
++    let mechanism = match crate::lower::fragment::imageblock_in_attachments(p) {
++        true => ImageblockMechanism::ColorAttachments,
++        false => ImageblockMechanism::StorageImageInterlock,
++    };
++    let stored = mechanism == ImageblockMechanism::StorageImageInterlock;
++    if stored && writes && r.alpha_to_coverage {
+         return Err(Unsupported::not_implemented(Feature::Imageblocks).into());
+     }
+     Ok(Some(FragmentImageblock {
+-        mechanism: ImageblockMechanism::StorageImageInterlock,
++        mechanism,
+         words,
+         master,
+         data_size,
+         alignment,
+     }))
+ }
++
++/// `r` with the color attachments of imageblock `ib` beside its own, where they hold it
++/// (`ImageblockMechanism::ColorAttachments`); `None` where they do not.
++pub fn with_attachments(
++    r: &RenderLinkInputs,
++    ib: Option<&FragmentImageblock>,
++) -> Result<Option<RenderLinkInputs>, Error> {
++    let Some(ib) = ib.filter(|ib| ib.mechanism == ImageblockMechanism::ColorAttachments) else {
++        return Ok(None);
++    };
++    let mut r = r.clone();
++    for (color, format) in imageblock_attachments(ib.words) {
++        match r.color_attachments.get_mut(color as usize) {
++            Some(slot @ None) => *slot = Some(ColorAttachmentDescriptor::new(format)),
++            _ => return Err(Unsupported::not_implemented(Feature::Imageblocks).into()),
++        }
++    }
++    Ok(Some(r))
++}
+diff --git a/crates/metal2vulkan/src/pipeline/mod.rs b/crates/metal2vulkan/src/pipeline/mod.rs
+index cd5f8d2..81236c6 100644
+--- a/crates/metal2vulkan/src/pipeline/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/mod.rs
+@@ -116,9 +116,10 @@ pub use descriptor::{
+     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+ };
+ pub use graphics::{
+-    BlendState, ColorAttachmentState, EmulatedTessellation, FragmentImageblock, GraphicsState,
+-    ImageblockMechanism, InputAttachmentUse, ShaderTestsUse, ShadowStencilUse, StandInUse,
+-    StandInView, StorageAttachmentUse, StorageAttachmentView, TessellationState,
++    imageblock_attachments, BlendState, ColorAttachmentState, EmulatedTessellation,
++    FragmentImageblock, GraphicsState, ImageblockMechanism, InputAttachmentUse, ShaderTestsUse,
++    ShadowStencilUse, StandInUse, StandInView, StorageAttachmentUse, StorageAttachmentView,
++    TessellationState,
+ };
+ pub use interface::{
+     AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, DescriptorView,
+diff --git a/crates/metal2vulkan/src/tests/engine_fragment_imageblock.rs b/crates/metal2vulkan/src/tests/engine_fragment_imageblock.rs
+index 03fe73d..2475087 100644
+--- a/crates/metal2vulkan/src/tests/engine_fragment_imageblock.rs
++++ b/crates/metal2vulkan/src/tests/engine_fragment_imageblock.rs
+@@ -8,6 +8,10 @@
+ //!   storage image whose layer `w` is word `w` of the pixel's cell, reads its input view and writes
+ //!   its output view at the master layout's offsets, notes `RuntimeFact::FragmentImageblock`, and
+ //!   passes L3. Elsewhere it is refused, naming every capability it lacks.
++//! - On a device that orders framebuffer fetch through input attachments and has no pixel interlock,
++//!   the cell is color attachments past the pipeline's own: each function reads its input view
++//!   through their input attachments and returns its output view as their colors, without an
++//!   interlock or a storage image, and link adds the attachments to the pipeline's.
+ //! - A function that writes its imageblock and returns a sample mask writes only where the mask
+ //!   covers the pixel's sample (bit 0), and views of two structurally different masters each reach
+ //!   their own master's bytes of a cell as large as the larger master.
+@@ -44,7 +48,7 @@ use crate::device::requirements::VkFeature;
+ use crate::device::{Device, DeviceDescription, DevicePolicy, DeviceProfile};
+ use crate::error::{BindError, Capability, Error, Feature, Needs};
+ use crate::library::Library;
+-use crate::lower::fragment::DiscardForm;
++use crate::lower::fragment::{imageblock_in_attachments, DiscardForm};
+ use crate::metal::PixelFormat;
+ use crate::pipeline::descriptor::{
+     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
+@@ -56,7 +60,7 @@ use crate::pipeline::testing::{
+     compile, engine_dir, fixtures_dir, interlocked_coherence, link_and_validate, llvm_assemble,
+     typed_module, AssembleError, Scratch,
+ };
+-use crate::pipeline::{ImageblockMechanism, RenderPipeline};
++use crate::pipeline::{imageblock_attachments, ImageblockMechanism, RenderPipeline};
+ use crate::spirv::ir::{ExecMode, Inst, Terminator, TypedModule};
+ use crate::spirv::testing::{committed_profiles, spirv_dis};
+ use crate::vk;
+@@ -291,6 +295,9 @@ fn each_view_reaches_its_master_words_inside_the_interlock() {
+         let f = p.fields();
+         for e in &VIEWS {
+             let what = format!("{} on {stem}", e.entry);
++            if imageblock_in_attachments(&p) {
++                continue; // the_cell_is_color_attachments_where_they_order_a_fetch
++            }
+             let mut missing = Vec::new();
+             if !f.fragment.pixel_interlock {
+                 missing.push(VkFeature::FragmentShaderPixelInterlock);
+@@ -624,6 +631,120 @@ fn the_public_imageblock_fixture_compiles_inside_the_interlock() {
+     assert!(!reads.is_empty() && !writes.is_empty());
+ }
+ 
++/// `moltenvk-m3` without the interlocks, and with color attachment access in rasterization order.
++fn ordered_attachments() -> Device {
++    let mut desc = description("moltenvk-m3");
++    for f in [
++        VkFeature::FragmentShaderPixelInterlock,
++        VkFeature::FragmentShaderSampleInterlock,
++    ] {
++        desc.features.remove(&f);
++    }
++    desc.features
++        .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
++    desc.extensions
++        .insert(crate::device::requirements::VkExtension::ExtRasterizationOrderAttachmentAccess);
++    Device::new(desc, DevicePolicy::default()).expect("device")
++}
++
++/// Where color attachments hold the cell, a function reads and returns them as colors: words
++/// `4 * i` on are attachment `7 - i`. Its module has no interlock, no storage image and no early
++/// tests it does not declare, and passes L3; the pipeline lists the attachment beside its own,
++/// written only by a function that writes its imageblock, and one that has an attachment of its
++/// own there is refused. Alpha to coverage drops the write with the colors, so it links.
++#[test]
++fn the_cell_is_color_attachments_where_they_order_a_fetch() {
++    let Some(bc) = views() else {
++        return;
++    };
++    let dev = ordered_attachments();
++    let p = dev.profile();
++    assert!(imageblock_in_attachments(p));
++    let budget = Budget::standard();
++    for e in &VIEWS {
++        let (_, m) =
++            typed_module(&bc, e.entry, p).unwrap_or_else(|err| panic!("{}: {err}", e.entry));
++        let modes = &m.entry().modes;
++        // `[[early_fragment_tests]]` of the function itself.
++        let early = e.entry == "imageblock_accumulate";
++        assert!(
++            !modes.contains(&ExecMode::PixelInterlockOrdered),
++            "{}: {modes:?}",
++            e.entry
++        );
++        assert_eq!(
++            modes.contains(&ExecMode::EarlyFragmentTests),
++            early,
++            "{}: {modes:?}",
++            e.entry
++        );
++        let a = compile(&bc, e.entry, p).unwrap_or_else(|err| panic!("{}: {err}", e.entry));
++        assert_eq!(
++            fact(&a.facts),
++            Some((e.words, e.writes, e.data_size, e.alignment)),
++            "{}",
++            e.entry
++        );
++        let fetched = a
++            .facts
++            .contains(&RuntimeFact::FramebufferFetch { color: 7 });
++        let (_, words) =
++            link_and_validate(&a, p).unwrap_or_else(|err| panic!("{}: {err}", e.entry));
++        let dis = spirv_dis(&words);
++        assert!(
++            !dis.contains("OpImageWrite") && !dis.contains("R32ui"),
++            "{dis}"
++        );
++        assert_eq!(dis.contains("SubpassData"), fetched, "{}", e.entry);
++        // A view of part of a cell, read or written, needs the attachment's own texel.
++        let partial = e.written_layers.len() < e.words as usize;
++        assert_eq!(
++            fetched,
++            !e.writes || partial || !e.read_layers.is_empty(),
++            "{}",
++            e.entry
++        );
++
++        for samples in [1, 4] {
++            let mut d = render(&bc, e.entry);
++            d.alpha_to_coverage = true;
++            d.raster_sample_count = samples;
++            let r = dev
++                .compile_render_pipeline(&d, &budget)
++                .unwrap_or_else(|err| panic!("{} at {samples}: {err}", e.entry));
++            let fi = r.graphics.fragment_imageblock.expect("imageblock");
++            assert_eq!(
++                (fi.mechanism, fi.words),
++                (ImageblockMechanism::ColorAttachments, e.words)
++            );
++            assert_eq!(r.graphics.color_attachments.len(), 8);
++            let held = r.graphics.color_attachments[7].expect("the cell's attachment");
++            assert_eq!(held.format, vk::Format::R32G32B32A32_UINT);
++            use vk::ColorComponentFlags as C;
++            let all = C::R | C::G | C::B | C::A;
++            let none = vk::ColorComponentFlags::empty();
++            assert_eq!(
++                held.write_mask,
++                if e.writes { all } else { none },
++                "{}",
++                e.entry
++            );
++            assert!(r.graphics.storage_attachments.is_empty());
++            assert!(!r.graphics.fragment_writes_memory, "{}", e.entry);
++        }
++        let mut d = render(&bc, e.entry);
++        d.color_attachments[7] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++        refused_not_implemented(dev.compile_render_pipeline(&d, &budget), e.entry);
++    }
++    let held = |words| imageblock_attachments(words).collect::<Vec<_>>();
++    assert_eq!(
++        held(5),
++        [(7, PixelFormat::RGBA32Uint), (6, PixelFormat::R32Uint)]
++    );
++    assert_eq!(held(3), [(7, PixelFormat::RGBA32Uint)]);
++    assert_eq!(held(6)[1], (6, PixelFormat::RG32Uint));
++}
++
+ /// The blocks of `m`'s functions that write an image.
+ fn writing_blocks(m: &TypedModule) -> Vec<usize> {
+     m.blocks()
+diff --git a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+index d7016f0..ea56961 100644
+--- a/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
++++ b/crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv
+@@ -1,6 +1,6 @@
+ fixture	entry	amd-780m-hawkpoint-radv	amd-780m-radv	amd-rdna2-apu-radv	amd-rdna3-radv	gate-lavapipe	gate-lavapipe-x86_64	intel-arl-anv	intel-irisxe-anv	intel-irisxe-rplp-anv	intel-uhd770-rpls-anv	lavapipe	lunarg-desktop-baseline-2023	moltenvk-m3	nvidia-pascal-linux	nvidia-rtx50-linux	nvidia-rtx5080-laptop	roadmap-2022	swiftshader	vk12-floor
+ fragment_constant_color.ll	fragment_constant_color	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-fragment_custom_imageblock.ll	fragment_custom_imageblock	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++fragment_custom_imageblock.ll	fragment_custom_imageblock	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ fragment_depth_stencil.ll	fragment_depth_stencil	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{StencilExport; AnyOf[[Extension(ExtShaderStencilExport)], [Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{StencilExport; AnyOf[[Extension(ExtShaderStencilExport)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{StencilExport; AnyOf[[Extension(ExtShaderStencilExport)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics), Format { format: VK_FORMAT_R8_UINT, usage: StorageImage }, Feature(ShaderStorageImageExtendedFormats)]]}
+ fragment_escaping_pointer_integers.ll	escaping_pointer_integers	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{StageStoresAndAtomics; AnyOf[[Feature(FragmentStoresAndAtomics)]]}
+ fragment_quad_derivatives.ll	fragment_quad_derivatives	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+@@ -416,9 +416,9 @@ engine/cfb_depth_never.ll	cfb_dn_count_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfb_depth_never.ll	cfb_dn_count_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{StageStoresAndAtomics; AnyOf[[Feature(FragmentStoresAndAtomics)]]}
+ engine/cfb_depth_never.ll	cfb_dn_red_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfb_imageblock_masters.air.ll	cfb_ib_rect	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/cfb_imageblock_masters.air.ll	cfb_ib_splat_swapped	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/cfb_imageblock_masters.air.ll	cfb_ib_splat_swapped	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/cfb_imageblock_masters.ll	cfb_ib_rect	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/cfb_imageblock_masters.ll	cfb_ib_splat_swapped	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/cfb_imageblock_masters.ll	cfb_ib_splat_swapped	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/cfb_rate_layers.air.ll	cfb_rl_layer	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{LayeredRendering; AnyOf[[Feature(ShaderOutputLayer)], [Feature(GeometryShader)]]}	ok	ok	ok	ok	Unsupported{LayeredRendering; AnyOf[[Feature(ShaderOutputLayer)], [Feature(GeometryShader)]]}	Unsupported{LayeredRendering; AnyOf[[Feature(ShaderOutputLayer)], [Feature(GeometryShader)]]}	Unsupported{LayeredRendering; AnyOf[[Feature(ShaderOutputLayer)], [Feature(GeometryShader)]]}
+ engine/cfb_rate_layers.air.ll	cfb_rl_amp	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfb_rate_layers.air.ll	cfb_rl_full	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+@@ -497,14 +497,14 @@ engine/cfit_tile_imageblock.air.ll	cfit_ib_tile_resolve	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.air.ll	cfit_ib_tile_resolve_halves	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.air.ll	cfit_ib_tile_aliased	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}
+ engine/cfit_tile_imageblock.air.ll	cfit_ib_rect	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/cfit_tile_imageblock.air.ll	cfit_ib_splat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/cfit_tile_imageblock.air.ll	cfit_ib_splat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/cfit_tile_imageblock.ll	cfit_ib_tile_clear	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.ll	cfit_ib_tile_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.ll	cfit_ib_tile_resolve	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.ll	cfit_ib_tile_resolve_halves	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_imageblock.ll	cfit_ib_tile_aliased	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}
+ engine/cfit_tile_imageblock.ll	cfit_ib_rect	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/cfit_tile_imageblock.ll	cfit_ib_splat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/cfit_tile_imageblock.ll	cfit_ib_splat	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/cfit_tile_memory.air.ll	cfit_tile_memory_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_memory.air.ll	cfit_tile_memory_dump	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/cfit_tile_memory.air.ll	cfit_tile_memory_shift	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+@@ -1004,22 +1004,22 @@ engine/fragment_fetch.ll	fetch_blend	NeedsInput{FramebufferFetch}	NeedsInput{Fra
+ engine/fragment_fetch.ll	fetch_scalar	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_fetch.ll	fetch_ordered	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.air.ll	imageblock_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/fragment_imageblock_views.air.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.air.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.air.ll	imageblock_clear_odd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.air.ll	imageblock_resolve	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+-engine/fragment_imageblock_views.air.ll	imageblock_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.air.ll	imageblock_two_masters	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_clear_odd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_resolve	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.air.ll	imageblock_two_masters	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.air.ll	imageblock_aliased	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
+ engine/fragment_imageblock_views.air.ll	imageblock_aliased_in	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}
+ engine/fragment_imageblock_views.air.ll	plain_color	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/fragment_imageblock_views.ll	imageblock_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/fragment_imageblock_views.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.ll	imageblock_clear_odd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.ll	imageblock_resolve	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+-engine/fragment_imageblock_views.ll	imageblock_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/fragment_imageblock_views.ll	imageblock_two_masters	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.ll	imageblock_transition	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.ll	imageblock_accumulate	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.ll	imageblock_clear_odd	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.ll	imageblock_resolve	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/fragment_imageblock_views.ll	imageblock_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/fragment_imageblock_views.ll	imageblock_two_masters	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/fragment_imageblock_views.ll	imageblock_aliased	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}	Unsupported{Imageblocks; NotImplemented}
+ engine/fragment_imageblock_views.ll	imageblock_aliased_in	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}	Unsupported{TileShading; NotImplemented}
+ engine/fragment_imageblock_views.ll	plain_color	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+@@ -1248,20 +1248,20 @@ engine/hsw_storage_writes.ll	hsw_held	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupport
+ engine/hwd_half_reads.air.ll	hwd_half_reads	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DescriptorCount; AnyOf[[Limit { limit: MaxPerStageDescriptorStorageBuffers, required: 5, available: 4 }]]}
+ engine/hwd_half_reads.ll	hwd_half_reads	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{DescriptorCount; AnyOf[[Limit { limit: MaxPerStageDescriptorStorageBuffers, required: 5, available: 4 }]]}
+ engine/ibs_sample_imageblocks.air.ll	ibs_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/ibs_sample_imageblocks.air.ll	ibs_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.air.ll	ibs_write_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.air.ll	ibs_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.air.ll	ibs_add_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.air.ll	ibs_write_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.air.ll	ibs_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_write_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_add_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_write_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.air.ll	ibs_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+ engine/ibs_sample_imageblocks.air.ll	ibs_plain	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/ibs_sample_imageblocks.ll	ibs_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/ibs_sample_imageblocks.ll	ibs_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.ll	ibs_write_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.ll	ibs_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.ll	ibs_add_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.ll	ibs_write_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/ibs_sample_imageblocks.ll	ibs_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/ibs_sample_imageblocks.ll	ibs_write	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.ll	ibs_write_early	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.ll	ibs_add	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.ll	ibs_add_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.ll	ibs_write_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/ibs_sample_imageblocks.ll	ibs_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+ engine/ibs_sample_imageblocks.ll	ibs_plain	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/icb_copy_encode.air.ll	icb_copy_encode	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(BufferDeviceAddress), Feature(ShaderInt64)]]}	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(ShaderInt64)]]}	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(ShaderInt64)]]}	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(BufferDeviceAddress), Feature(ShaderInt64)]]}
+ engine/icb_copy_encode.ll	icb_copy_encode	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(BufferDeviceAddress), Feature(ShaderInt64)]]}	ok	ok	ok	ok	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(ShaderInt64)]]}	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(ShaderInt64)]]}	Unsupported{GpuEncodedIndirectCommands; AnyOf[[Feature(BufferDeviceAddress), Feature(ShaderInt64)]]}
+@@ -1345,14 +1345,14 @@ engine/ido_draw_order.ll	ido_samples	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	o
+ engine/ido_draw_order.ll	ido_full	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/ido_draw_order.ll	ido_triple	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/ido_draw_order.ll	ido_quintuple	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	ok	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	NeedsInput{FramebufferFetch}	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{FramebufferFetch; AnyOf[[Feature(RasterizationOrderColorAttachmentAccess)], [Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_count.air.ll	k10ex_imageblock_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_count.ll	k10ex_imageblock_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_discard.air.ll	k10ex_imageblock_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_discard.ll	k10ex_imageblock_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_read.air.ll	k10ex_imageblock_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+-engine/k10ex_imageblock_read.ll	k10ex_imageblock_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
+-engine/k10ex_imageblock_views.air.ll	k10ex_imageblock_views	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/k10ex_imageblock_views.ll	k10ex_imageblock_views	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_count.air.ll	k10ex_imageblock_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_count.ll	k10ex_imageblock_count	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_discard.air.ll	k10ex_imageblock_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_discard.ll	k10ex_imageblock_discard	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_read.air.ll	k10ex_imageblock_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/k10ex_imageblock_read.ll	k10ex_imageblock_read	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}
++engine/k10ex_imageblock_views.air.ll	k10ex_imageblock_views	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/k10ex_imageblock_views.ll	k10ex_imageblock_views	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/k10ts_alias_probe.air.ll	k10ts_alias_probe	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}
+ engine/k10ts_alias_probe.ll	k10ts_alias_probe	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}
+ engine/k10ts_tile_grid.air.ll	k10ts_tile_grid	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}	NeedsInput{TileAttachments}
+@@ -1818,15 +1818,15 @@ engine/rfs_async_copy.ll	rfs_async_copy_1	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/rfs_async_copy.ll	rfs_async_copy_2	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/rfs_async_copy.ll	rfs_async_copy_4	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/rfs_imageblock_cover.air.ll	cover_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/rfs_imageblock_cover.air.ll	cover_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.air.ll	cover_two_down	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.air.ll	cover_two_up	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.air.ll	cover_two_word	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.air.ll	cover_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.air.ll	cover_two_down	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.air.ll	cover_two_up	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.air.ll	cover_two_word	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/rfs_imageblock_cover.ll	cover_vertex	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+-engine/rfs_imageblock_cover.ll	cover_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.ll	cover_two_down	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.ll	cover_two_up	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+-engine/rfs_imageblock_cover.ll	cover_two_word	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.ll	cover_masked	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.ll	cover_two_down	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.ll	cover_two_up	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
++engine/rfs_imageblock_cover.ll	cover_two_word	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	ok	ok	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock)]]}	ok	Unsupported{Imageblocks; AnyOf[[Feature(FragmentShaderPixelInterlock), Feature(FragmentStoresAndAtomics)]]}
+ engine/rfs_kernel_lod.air.ll	lod_2d	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/rfs_kernel_lod.air.ll	lod_2d_array	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+ engine/rfs_kernel_lod.air.ll	lod_3d	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok	ok
+diff --git a/docs/API.md b/docs/API.md
+index 812bb7e..5599d81 100644
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -576,8 +576,10 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
+   `VK_EXT_shader_stencil_export`.
+ - A raster order group on a framebuffer color attachment uses ordered fragment interlock where
+   enabled. Without it, `VK_EXT_rasterization_order_attachment_access` provides ordering for
+-  framebuffer-only groups through input attachments. Groups on buffers, storage textures or
+-  imageblocks still require a fragment interlock.
++  framebuffer-only groups through input attachments. Groups on buffers and storage textures still
++  require a fragment interlock. So does an explicit imageblock in a storage image; without an
++  interlock the pass's last color attachments hold it, ordered as any attachment is
++  (`pipeline::imageblock_attachments`).
+ - `[[barycentric_coord]]` reads `BaryCoordKHR` or `BaryCoordNoPerspKHR`, whose vertex order is
+   Vulkan's first-vertex order and Metal's for every primitive type. A `float3` read takes the
+   first two weights and computes the third as `1 - (x + y)` in `float`, as Metal does, not the

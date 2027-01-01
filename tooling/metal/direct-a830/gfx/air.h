@@ -120,6 +120,14 @@ struct gfx_extended_output {
     uint8_t rgb_operation, alpha_operation; /* MTLBlendOperation, MTLBlendFactor */
     uint8_t source_rgb, destination_rgb, source_alpha, destination_alpha;
 };
+/* The colour attachment that holds words 4 * i on of an imageblock cell of `bytes` bytes is GFX_COLOR_SLOTS - 1 - i:
+ * its MTLPixelFormat (RGBA32Uint, or R32Uint and RG32Uint for the last one or two words), 0 past the cell. The
+ * translator's imageblock_attachments. */
+static inline uint32_t gfx_imageblock_format(uint32_t bytes, uint32_t i)
+{
+    const uint32_t words = (bytes + 3) / 4;
+    return words <= 4 * i ? 0 : words - 4 * i == 1 ? 53 : words - 4 * i == 2 ? 103 : 123;
+}
 enum { GFX_EXPORT_COVERAGE = 0x100, GFX_EXPORT_ALPHA_ONE = 0x200, GFX_EXPORT_SAMPLES = 0xff };
 
 struct gfx_air_stage {
@@ -166,6 +174,10 @@ struct gfx_air_stage {
     /* GFX_VERTEX: a bit for each linked vertex location whose [[attribute(n)]] the function declares as float
      * or half. Metal converts an integer vertex format that such an attribute reads: 5 is read as 5.0. */
     uint32_t float_attributes;
+    /* Fragment stage: the bytes of the imageblock cell its function's [[imageblock_data]] views reach and their
+     * alignment, 0 without one. The cell's words are the texels of colour attachments 7, 6, .. (gfx_imageblock_format),
+     * which the function reads as input attachments and writes as colours; the pipeline names none there. */
+    uint32_t imageblock_bytes, imageblock_alignment;
     /* Fragment stage, from the pipeline (the translator leaves both 0). */
     struct gfx_extended_output extended[GFX_COLOR_SLOTS];
     /* Where the stage blends: the pass's sample count (GFX_EXPORT_SAMPLES), and alpha-to-coverage and

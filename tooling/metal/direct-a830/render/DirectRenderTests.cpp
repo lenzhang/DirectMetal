@@ -948,6 +948,103 @@ void framebuffer_fetch(std::span<const uint8_t> library, bool hardware)
             "framebuffer fetch uses the tiled color and UBWC flag planes");
 }
 
+// A fragment function's own record of tile memory (explicit imageblock, [[imageblock_data]]): the engine keeps its 20 bytes
+// in the pass's last two colours, which no caller attaches. In the shape of Maps' satellite passes: one draw writes the
+// record, a plain one comes between, one reads and writes it, one reads it. The mock runs no shaders: probes/imageblockrecord
+// compares the pixels on a GPU.
+void fragment_imageblock(std::span<const uint8_t> library)
+{
+    constexpr uint32_t W = 256, H = 128;
+    constexpr uint32_t rgba32 = uint32_t(rop::PixelFormat::RGBA32Uint), r32 = uint32_t(rop::PixelFormat::R32Uint);
+    for (const uint32_t samples : {1u, 4u})
+        for (const Mode mode : {Mode::Sysmem, Mode::Gmem}) {
+            Fixture f;
+            const auto target = f.engine.allocate(W * H * 4), other = f.engine.allocate(W * H * 4);
+            const auto program = [&](const char* fragment) {
+                auto descriptor = pipeline(library, "imageblock_vs", fragment, rop::PixelFormat::BGRA8Unorm);
+                descriptor.attributes = {};
+                descriptor.layouts = {};
+                descriptor.formats.samples = samples;
+                return f.engine.create_render_pipeline(descriptor);
+            };
+            const auto write = program("imageblock_write_fs"), add = program("imageblock_add_fs"),
+                       show = program("imageblock_show_fs"), plain = program("imageblock_plain_fs");
+            require(write.imageblock().bytes == 20 && write.imageblock().alignment == 4 && add.imageblock().bytes == 20 &&
+                    show.imageblock().bytes == 20 && !plain.imageblock().bytes, "a pipeline states its function's record");
+            RenderPass pass{.width = W, .height = H, .samples = samples, .mode = mode};
+            pass.colors[0] = Attachment{.format = rop::PixelFormat::BGRA8Unorm, .load = tiler::LoadAction::Clear};
+            (samples == 1 ? pass.colors[0]->backing : pass.colors[0]->resolve) = {.storage = {target}, .row_pitch = W * 4};
+            pass.colors[0]->store = samples == 1 ? tiler::StoreAction::Store : tiler::StoreAction::MultisampleResolve;
+            const auto draw = [&](RenderEncoder& encoder, const RenderPipeline& state) {
+                encoder.set_pipeline(state);
+                encoder.draw({.vertex_count = 3, .instance_count = 1});
+            };
+            RenderEncoder encoder(pass);
+            for (const auto* state : {&write, &plain, &add, &show})
+                draw(encoder, *state);
+            const auto commands = f.engine.encode(encoder);
+            const auto& frame = commands.streams().front();
+            require(commands.streams().size() == 1 && frame.mode == mode, "the record lives in either mode");
+            require(mode == Mode::Sysmem || frame.tile_transfer_bytes == uint64_t(W) * H * 4,
+                    "no tile loads or stores the record");
+            const auto draws = draw_registers(frame);
+            require(draws.size() == 4, "four draws");
+            const auto writes = [](const Registers& regs, unsigned color) {
+                return (regs.at(REG_A6XX_RB_MRT_CONTROL(color)) & A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE__MASK) &&
+                    (regs.at(REG_A6XX_RB_PS_OUTPUT_MASK) >> 4 * color & 15);
+            };
+            for (const unsigned color : {6u, 7u}) {
+                require(writes(draws[0], color) && writes(draws[2], color), "a draw writes its record");
+                require(!writes(draws[1], color) && !writes(draws[3], color), "a draw that has no record, or only reads it, leaves it");
+            }
+            for (const unsigned i : {0u, 1u, 2u, 3u}) {
+                const auto order = draws[i].at(GRAS_SC_CNTL(A8XX).reg) & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK;
+                require(!!order == (i >= 2), "a draw that reads the record is ordered");
+            }
+            f.submit(commands);
+
+            // The pass ends in the middle and goes on: the record is kept between its parts.
+            RenderEncoder whole(pass);
+            draw(whole, write);
+            const auto first = f.engine.split(whole);
+            for (const auto& [color, format] : {std::pair{7u, rgba32}, {6u, r32}}) {
+                const auto& a = first.pass().colors[color];
+                const auto& b = whole.pass().colors[color];
+                require(a && b && uint32_t(a->format) == format && a->load == tiler::LoadAction::Clear &&
+                        a->store == tiler::StoreAction::Store && b->load == tiler::LoadAction::Load &&
+                        a->backing.storage.buffer &&
+                        a->backing.storage.buffer.gpu_address() == b->backing.storage.buffer.gpu_address(),
+                        "the record survives the split");
+            }
+            draw(whole, show);
+            f.submit(f.engine.encode(first));
+            f.submit(f.engine.encode(whole));
+
+            // A later pass has a record of its own: it does not go on in the earlier one.
+            if (samples == 1) {
+                RenderEncoder into(pass), next(pass);
+                draw(into, write);
+                next.state() = into.state();
+                auto loads = pass;
+                loads.colors[0]->load = tiler::LoadAction::Load;
+                RenderEncoder reads(loads), paints(loads);
+                draw(reads, show);
+                draw(paints, plain);
+                require(!DirectRenderEngine::merge(into, reads), "a pass that reads the record stays a pass");
+                require(DirectRenderEngine::merge(into, paints), "a pass without it joins");
+            }
+
+            // The colours of the record are the pass's last two, and a caller's own are refused there.
+            auto taken = pass;
+            taken.colors[7] = Attachment{.format = rop::PixelFormat::RGBA8Unorm, .load = tiler::LoadAction::Clear};
+            RenderEncoder refused(taken);
+            draw(refused, write);
+            require(std::string(f.engine.encode(refused).refusal()).find("color format differs from the pass") != std::string::npos,
+                    "a pass whose own colour lies where the record does is refused");
+        }
+    std::cout << "fragment imageblock: both modes, 1 and 4 samples\n";
+}
+
 // S42-shape guard (REA2 + REA3 + narrowed FBF wait-set): the S42 WindowServer
 // fault fetched 0x3e80e000, the low 32 bits of the WS-window VA 0x7d3e80e000
 // (slot-0 window base 0x7d00000000). Under the narrowed FBF wait set (where
@@ -8438,8 +8535,9 @@ DirectShaderArchiveAccess::Record with_binary(const DirectShaderArchiveAccess::R
     return {record.key, std::make_shared<DirectCachedShader>(meta, bytes.data(), bytes.size())};
 }
 
-// A linked-pipeline record as an older artifact version has it: 12, the layout before the locations a function
-// declares as float (twelve info words and not thirteen), 11, whose
+// A linked-pipeline record as an older artifact version has it: 13, the layout before the fragment function's imageblock
+// cell (thirteen info words and not fifteen), 12, the layout before the locations a function
+// declares as float (twelve info words), 11, whose
 // ordinary stages say amplification 1 (that is a stage amplified for a count of one now), 10, the
 // layout before the slots whose elements may end inside a word (eleven info words and not twelve), 9, the
 // layout before the stages of a patch pipeline (a fragment flag instead of the mask of stages, eight
@@ -8447,7 +8545,7 @@ DirectShaderArchiveAccess::Record with_binary(const DirectShaderArchiveAccess::R
 // alone wrote 31 under the number 8), 7, whose stages place a runtime separate sampler in one
 // descriptor slot (before its linear twin), or 6, the layout before the merge of dual-source blending
 // (W-089) and GL's clip space (W-093), whose stages carry seven info words (either side's version 6
-// had one of the two fields). It reads a record of version `from` (13, today's, or an older one this helper wrote).
+// had one of the two fields). It reads a record of version `from` (14, today's, or an older one this helper wrote).
 // The key stays, so a renderer that read the record as its own would take it.
 DirectShaderArchiveAccess::Record stale_render_artifact(const DirectShaderArchiveAccess::Record& record, uint32_t from,
                                                         uint32_t version)
@@ -8473,8 +8571,8 @@ DirectShaderArchiveAccess::Record stale_render_artifact(const DirectShaderArchiv
         append(bytes, std::span<const gfx_air_spec>(reader.read<gfx_air_spec>()));
         append(bytes, std::span<const uint8_t>(reader.read<uint8_t>()));
         auto info = reader.read<uint32_t>();
-        require(info.size() == (from >= 13 ? 13 : from >= 11 ? 12 : from == 10 ? 11 : 8), "the version's info words");
-        info.resize(version < 7 ? 7 : version < 10 ? 8 : version == 10 ? 11 : 12);
+        require(info.size() == (from >= 14 ? 15 : from == 13 ? 13 : from >= 11 ? 12 : from == 10 ? 11 : 8), "the version's info words");
+        info.resize(version < 7 ? 7 : version < 10 ? 8 : version == 10 ? 11 : version <= 12 ? 12 : 13);
         info[4] = std::max(info[4], 1u);
         append(bytes, std::span<const uint32_t>(info));
         auto attributes = reader.read<uint32_t>();
@@ -8562,7 +8660,7 @@ void warm(std::span<const uint8_t> air)
             require(std::ranges::equal(first.program(stage).binary, rebuilt.program(stage).binary),
                     "the rebuilt shader binaries match a cold compile");
     };
-    for (const uint32_t version : {12u, 11u, 10u, 9u, 8u, 7u, 6u}) {
+    for (const uint32_t version : {13u, 12u, 11u, 10u, 9u, 8u, 7u, 6u}) {
         stale = stale_render_artifact(stale, version + 1, version);
         refused(stale);
     }
@@ -19054,6 +19152,7 @@ int main(int argc, char* argv[])
                 framebuffer_fetch(library, false);
                 apple_fetch_reference(argv[2]);
             }
+            else if (scenario == "fragment-imageblock") fragment_imageblock(library);
             else if (scenario == "framebuffer-fetch-live") framebuffer_fetch(library, true);
             else if (scenario == "fbf-selfcheck") fbf_selfcheck(library);
             else if (scenario == "pending-write-sync") pending_write_sync(library);

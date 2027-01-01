@@ -1097,3 +1097,30 @@ fragment float4 min_lod_plain_fs(float4 p [[position]], texture2d<float> t [[tex
 vertex float4 min_lod_vs(uint i [[vertex_id]], texture2d<float> t [[texture(3)]], sampler s [[sampler(1)]]) {
     return t.sample(s, float2(i), gradient2d(float2(0), float2(0)), min_lod_clamp(3));
 }
+
+// A record of tile memory of the functions' own, in the shape of Maps' (five floats in one raster order group).
+struct TileRecord {
+    float depth [[raster_order_group(0)]];
+    float a [[raster_order_group(0)]];
+    float b [[raster_order_group(0)]];
+    float c [[raster_order_group(0)]];
+    float weight [[raster_order_group(0)]];
+};
+struct TileRecordOut {
+    TileRecord record [[imageblock_data]];
+};
+vertex float4 imageblock_vs(uint i [[vertex_id]]) {
+    return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);
+}
+fragment TileRecordOut imageblock_write_fs(float4 p [[position]]) {
+    return {{p.x, p.y, 2, 3, 1}};
+}
+fragment TileRecordOut imageblock_add_fs(TileRecord r [[imageblock_data]]) {
+    return {{r.depth, r.a + 1, r.b + 2, r.c + 3, r.weight + 1}};
+}
+fragment float4 imageblock_show_fs(TileRecord r [[imageblock_data]]) {
+    return float4(r.a, r.b, r.c, r.depth) / r.weight;
+}
+fragment float4 imageblock_plain_fs() {
+    return float4(0, 1, 0, 1);
+}

@@ -216,7 +216,10 @@ patches=(
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
-patch_ids=$(shasum -a 256 "${patches[@]}" "$standalone_patch" "$ordered_attachment_patch" | cut -d ' ' -f1 | paste -sd ' ' -)
+# Explicit imageblocks of fragment functions, in ordered color attachments (W-571), on top of the patch above.
+# All of it was refused: no golden cell moves.
+imageblock_patch="$here/air/0097-translator-fragment-imageblocks-in-color-attachments.patch"
+patch_ids=$(shasum -a 256 "${patches[@]}" "$standalone_patch" "$ordered_attachment_patch" "$imageblock_patch" | cut -d ' ' -f1 | paste -sd ' ' -)
 source_id="$revision $(shasum -a 256 "$0" | cut -d ' ' -f1) $patch_ids"
 # BEGIN NAM metadata
 source_id="$revision $(sed '/^# BEGIN NAM metadata$/,/^# END NAM metadata$/d' "$0" | shasum -a 256 | cut -d ' ' -f1) $patch_ids"
@@ -266,6 +269,7 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
     --include='crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv' \
     --include='docs/API.md' \
     "$ordered_attachment_patch"
+  git -C "$stage" apply "$imageblock_patch"
   # The threadgroup zero-fill pair changes translated output (a zeroinitializer threadgroup global
   # gains its zero-fill barrier), so the staged semantics version moves with the port: one above
   # whatever this line already closes at (1938 here, the cargo-red lane's bump), i.e. 1939. The
@@ -298,7 +302,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1969 translates samplers in constant tables and pointers that walk tables of pointers (0093: refusals become translations).
   # 1970 translates what OpenCL kernels add: mul24, mad24, mad and prefetch (0095: refusals become translations).
   # 1971 translates libraries built with debug information (0096: refusals become translations).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1971;/' \
+  # 1972 translates explicit imageblocks of fragment functions without an interlock (0097: refusals become translations).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1972;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

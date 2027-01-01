@@ -334,7 +334,8 @@ inline void put_stages(Writer& out, const gfx_air_stage* const* stages)
         out.array(s.blob, s.blob_bytes);
         out.put(std::array{s.bindings, s.writes, s.heap_slots, s.force_sample_shading, s.amplification,
                            s.no_memory_writes, s.second_output, s.negative_one_to_one, s.patch_type, s.control_points,
-                           s.push_base, s.tail_buffers, s.export_flags, s.float_attributes});
+                           s.push_base, s.tail_buffers, s.export_flags, s.float_attributes, s.imageblock_bytes,
+                           s.imageblock_alignment});
         out.put(s.attributes);
         out.array(s.extended, GFX_COLOR_SLOTS);
     }
@@ -355,7 +356,7 @@ struct Stages {
             row.arguments = in.array<gfx_air_word>();
             row.specs = in.array<gfx_air_spec>();
             row.blob = in.array<uint8_t>();
-            const auto f = in.get<std::array<uint32_t, 14>>();
+            const auto f = in.get<std::array<uint32_t, 16>>();
             const auto attributes = in.get<std::array<uint32_t, GFX_VERTEX_ATTRIBUTES>>();
             const auto extended = in.array<gfx_extended_output>();
             if (row.words.empty() || extended.size() != GFX_COLOR_SLOTS)
@@ -372,6 +373,7 @@ struct Stages {
             s.amplification = f[4], s.no_memory_writes = f[5], s.second_output = f[6], s.negative_one_to_one = f[7];
             s.patch_type = f[8], s.control_points = f[9], s.push_base = f[10], s.tail_buffers = f[11];
             s.export_flags = f[12], s.float_attributes = f[13];
+            s.imageblock_bytes = f[14], s.imageblock_alignment = f[15];
             std::copy(attributes.begin(), attributes.end(), s.attributes);
             std::copy(extended.begin(), extended.end(), s.extended);
             stages[i] = &s;

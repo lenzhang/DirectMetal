@@ -271,7 +271,7 @@ void behaviour(const Library& library, const Function& kernel, const Function& o
         check(compile() == first, std::string("compiles after ") + what);
     };
     damaged(0, 1, "this is not a message of the Direct compiler", "a foreign message");
-    damaged(4, 1, "speak versions 3 and 2", "another version of the messages");
+    damaged(4, 1, "speak versions 4 and 5", "another version of the messages");
     damaged(8, 4, "of different builds", "another layout of a program");
     damaged(20, 1, "of different builds", "another build");
     damaged(0, 0, "truncated", "a short message");

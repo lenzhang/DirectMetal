@@ -19,7 +19,7 @@ use metal2vulkan::{
             TessellationPartitionMode, VertexFormat, VertexStepFunction, Winding, vertex::vk_vertex_format},
     pipeline::{
         BindingSource, BufferForm, BufferKind, ColorAttachmentDescriptor, FunctionDescriptor,
-        HandleClass, ImageAccess, LoweringInputs, MeshPipelineDescriptor, PatchDomain, PipelineInterface, PipelineLayout,
+        HandleClass, ImageAccess, ImageblockMechanism, LoweringInputs, MeshPipelineDescriptor, PatchDomain, PipelineInterface, PipelineLayout,
         PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor, SamplerRef, SlotInterface,
         SpecKey, Stage, StageModule, StageSource, SyntheticBinding, TessellationDescriptor, VertexAttributeDescriptor,
         VertexBufferLayoutDescriptor, VertexDescriptor, VertexFetch, VertexFetchProjection, VertexStride,
@@ -165,6 +165,8 @@ struct AirStage {
     push_base: u32,
     tail_buffers: u32,
     float_attributes: u32,
+    imageblock_bytes: u32,
+    imageblock_alignment: u32,
     extended: [[u8; 8]; 8],
     export_flags: u32,
 }
@@ -701,6 +703,8 @@ struct Translation<'a> {
     push_base: u32,
     tail_buffers: u32,
     float_attributes: u32,
+    imageblock_bytes: u32,
+    imageblock_alignment: u32,
 }
 
 impl<'a> Translation<'a> {
@@ -743,6 +747,12 @@ impl<'a> Translation<'a> {
             _ => pipeline.graphics.fragment_writes_memory,
         };
         result.no_memory_writes = u32::from(!writes_memory);
+        if let (Stage::Fragment, Some(cell)) = (metal_stage, pipeline.graphics.fragment_imageblock) {
+            if cell.mechanism != ImageblockMechanism::ColorAttachments {
+                return Err("an imageblock outside the colour attachments".into());
+            }
+            (result.imageblock_bytes, result.imageblock_alignment) = (cell.data_size, cell.alignment);
+        }
         let mut colors = pipeline.graphics.color_attachments.iter().enumerate()
             .filter(|(_, attachment)| attachment.is_some()).map(|(index, _)| index);
         result.second_output = u32::from(metal_stage == Stage::Fragment
@@ -772,6 +782,8 @@ impl<'a> Translation<'a> {
             push_base: 0,
             tail_buffers: 0,
             float_attributes: 0,
+            imageblock_bytes: 0,
+            imageblock_alignment: 0,
         })
     }
 
@@ -1108,6 +1120,8 @@ impl<'a> Translation<'a> {
             push_base: self.push_base,
             tail_buffers: self.tail_buffers,
             float_attributes: self.float_attributes,
+            imageblock_bytes: self.imageblock_bytes,
+            imageblock_alignment: self.imageblock_alignment,
             extended: [[0; 8]; 8],
             export_flags: 0,
         }

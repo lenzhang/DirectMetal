@@ -319,6 +319,9 @@ struct RenderPass {
     bool visibility_accumulate = false;
     // Set by encode(): the colours it left out (drop_unused_memoryless); the pipelines still name their formats.
     uint8_t unused_colors = 0;
+    // Set by the engine: the colours that hold the imageblock of the pass (attach_imageblock). A pipeline that names
+    // no format there leaves them alone.
+    uint8_t imageblock_colors = 0;
 };
 
 struct VertexAttribute {
@@ -356,6 +359,8 @@ public:
     std::span<const gfx_air_resource> resources(gfx::Program program) const;
     // The patch a post-tessellation vertex function draws; null for every other pipeline.
     const gfx::PatchInfo* patch() const;
+    // The record of tile memory the fragment function reads and writes.
+    gfx::ImageblockCell imageblock() const;
     // The vertex outputs of one pass in VPC component order.
     const gfx::Linkage& linkage(gfx::Pass pass) const;
     // The driver data block a draw uploads for a stage under these bindings.
