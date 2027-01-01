@@ -89,8 +89,10 @@ static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface
                         auto& list = found->second;
                         if (auto at = std::find(list.begin(), list.end(), (IOSurfaceRef)ptr); at != list.end())
                             list.erase(at);
-                        if (list.empty())
+                        if (list.empty()) {
                             gDirectDeviceState->surfaceRefs.erase(found);
+                            gDirectDeviceState->surfacesWritten.erase(surfaceID);
+                        }
                     }
                 }
                 CFRelease(ptr);

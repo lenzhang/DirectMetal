@@ -403,6 +403,10 @@ static void dm213(id<MTLDevice> device, char** argv)
         Surface wide('x420', 32, 32, {{32, 32, 2}, {16, 16, 4}});
         auto video = [device newTextureWithDescriptor:describe(505, 32, 32) iosurface:wide.ref plane:0];
         require(video, "dm213 video texture");
+        const auto newPicture = [&] { // an unchanged one may not be decoded again (directHoldsPicture)
+            IOSurfaceLock(wide.ref, 0, nullptr);
+            IOSurfaceUnlock(wide.ref, 0, nullptr);
+        };
         auto read = newRead();
         read.name(0, video);
         auto counter = [device newBufferWithLength:16 options:shared];
@@ -416,6 +420,7 @@ static void dm213(id<MTLDevice> device, char** argv)
         for (const bool copy : {false, true}) {
             auto from = [device newBufferWithLength:64 options:shared], to = [device newBufferWithLength:64 options:shared];
             std::memset(from.contents, 0x5a, 64);
+            newPicture();
             Draws draws(16);
             std::vector<DirectHostKernelDispatch> dispatches(16);
             recordKernel(true);
@@ -453,6 +458,7 @@ static void dm213(id<MTLDevice> device, char** argv)
                        reader->ordinal <= dispatches.back().ordinal, "the decode stands before its kernel only" + what);
             expect(!copy || static_cast<const uint8_t*>(to.contents)[63] == 0x5a, "the copy beside a cut was made");
         }
+        newPicture();
         // Two passes over one target would continue each other; the second one's decode comes between them.
         const auto draws = run([device newCommandQueue], ^(id<MTLCommandBuffer> commands) {
             draw(commands, read.handles, false);
