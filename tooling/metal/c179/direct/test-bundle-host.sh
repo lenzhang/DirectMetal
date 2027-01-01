@@ -177,6 +177,15 @@ xcrun clang++ "${catalyst_flags[@]}" "$here/catalyst_register_host.mm" \
 codesign --force --sign - --timestamp=none "$out/catalyst-register-host"
 xcrun -sdk macosx metal -c "$direct/kernels/generate_mipmaps.metal" -o "$out/generate_mipmaps.air"
 xcrun -sdk macosx metallib "$out/generate_mipmaps.air" -o "$out/generate_mipmaps.metallib"
+# dm-264's libraries: one source without debug information, with variables, and with lines and the source.
+corpus_library() {
+    local name=$1
+    shift
+    xcrun -sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 "$@" "$direct/tools/testdata/corpus.metal" -o "$out/$name.metallib"
+}
+corpus_library corpus
+corpus_library corpus-variables -g
+corpus_library corpus-lines -gline-tables-only -frecord-sources
 case $# in
   0)
     if [ -f "$bundle/Contents/MacOS/libvulkan_freedreno.dylib" ]; then

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Host test of the shader corpus: test-corpus.py [DRIVER LIBRARY OTHER-LIBRARY]
+"""Host test of the shader corpus: test-corpus.py [DRIVER LIBRARY OTHER-LIBRARY [DEBUG-LIBRARY ...]]
 
 Run the offline directory and table tests unconditionally. The three arguments also exercise native compilation.
 DRIVER is piano-direct-batch-compile, the libraries are two of ours. A universal file must give the table of its newest
 AIR slice, and a library that is missing, unreadable, empty or only partly listed must fail the run and leave no table:
-QuartzCore, a universal file, gave an empty table and a passing run until 12-26."""
+QuartzCore, a universal file, gave an empty table and a passing run until 12-26. A DEBUG-LIBRARY is LIBRARY built with
+debug information and must give LIBRARY's table: until W-574 no function of such a library compiled."""
 import os
 import shutil
 import struct
@@ -26,11 +27,11 @@ if not unittest.TextTestRunner().run(suite).wasSuccessful():
 if len(sys.argv) == 1:
     print("PASS offline corpus tests. Native tests require DRIVER LIBRARY OTHER-LIBRARY.")
     sys.exit(0)
-if len(sys.argv) != 4:
+if len(sys.argv) < 4:
     sys.exit(__doc__)
 
 AIR, GPU = 0x01000017, 0x01000013
-driver, library, other = sys.argv[1], Path(sys.argv[2]).read_bytes(), Path(sys.argv[3]).read_bytes()
+driver, library, other, *debug = sys.argv[1], *(Path(name).read_bytes() for name in sys.argv[2:])
 checks = 0
 
 
@@ -116,6 +117,12 @@ with tempfile.TemporaryDirectory() as temporary:
     atlas = [row for row in thin if row.startswith("atlas_")]
     require(len(atlas) == 8 and all("\tOK\t" in row for row in atlas), "samplers and corners in constant tables", atlas)
     require(table("good", "fat") == thin and table("good", "fat64") == thin, "a universal file is its newest AIR slice")
+
+    for i, built in enumerate(debug):
+        require(b"Dwarf Version" in built or b"Debug Info Version" in built, "a debug library holds debug information")
+        status, text = run("debug", {f"debug{i}": (built, "")})
+        rows = table("debug", f"debug{i}")
+        require(status == 0 and rows == thin, "debug information changes no shader", (text, rows))
 
     offset, = struct.unpack_from("<Q", library, 24)
     empty = bytearray(library)

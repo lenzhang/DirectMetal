@@ -214,6 +214,10 @@ pipeline's reflection answers that as `pluginReturnData`. An OpenCL kernel calls
 are inlined before the AIR reader sees it. `DirectOpenCL.inc` and the files of the OpenGL path hold this.
 `dm-261-opencl` runs the system's OpenCL on the Direct device and compares the description of 36 arguments with Apple's driver.
 
+A `.metallib` an application ships may hold debug information (Xcode's "Produce Debugging Information", `metal -g` or
+`-gline-tables-only -frecord-sources`). The AIR reader skips all of it (`direct-a830/air/0096-*.patch`), and the corpus test
+compares the shaders with those of the same source built without. `dm-264-debug-library` makes pipelines of such libraries.
+
 `direct/test-bundle-host.sh BUNDLE DIRECT-A830-BUILD OUTPUT-DIR` exercises the
 loaded bundle through Metal with simulated GPU and display transports. For
 both bundle types it checks automatic and placement heaps, concurrent and

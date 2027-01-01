@@ -236,8 +236,15 @@ piano_batch_compile = executable('piano-direct-batch-compile', 'tools/direct-bat
 piano_corpus_library = custom_target('corpus.metallib', input : 'tools/testdata/corpus.metal',
   output : 'corpus.metallib',
   command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0', '@INPUT@', '-o', '@OUTPUT@'])
+# The same source with debug information, as Xcode's "Yes" and "Yes, include source code" build it (W-574): the same shaders.
+piano_corpus_debug = []
+foreach name, flags : {'variables' : ['-g'], 'lines' : ['-gline-tables-only', '-frecord-sources']}
+  piano_corpus_debug += custom_target('corpus-' + name + '.metallib', input : 'tools/testdata/corpus.metal',
+    output : 'corpus-' + name + '.metallib',
+    command : [xcrun, '-sdk', 'macosx', 'metal', '-std=metal3.1', '-mmacosx-version-min=14.0'] + flags + ['@INPUT@', '-o', '@OUTPUT@'])
+endforeach
 test('shader-corpus', prog_python, args : [files('tools/test-corpus.py'), piano_batch_compile, piano_corpus_library,
-  tiled_mipmap_library], suite : 'piano-direct-a830', timeout : 120)
+  tiled_mipmap_library, piano_corpus_debug], suite : 'piano-direct-a830', timeout : 120)
 
 # Graphics ISA dump: one stage through the engine's real gfx path
 # (gfx_translate_stage_air -> gfx_compile_native_stage), the disasm string of

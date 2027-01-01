@@ -1,0 +1,411 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0095.
+# Piano modification: a shader library built with debug information (`metal -g`, `-gline-tables-only`, and so an
+# application's library that ships with its symbols) is translated. Every function of such a library was refused with
+# "Abi(UnknownKey) at metadata of entry llvm.dbg.cu" (W-574: pipelines of DaVinci Resolve in a user's log).
+#  - Decode skips the named list `llvm.dbg.cu`, the module flags `Dwarf Version` and `Debug Info Version`, and the calls
+#    of `llvm.dbg.*`, as it skipped debug locations and records before.
+#  - A function's arguments and instructions as metadata, which only debug info names, keep their metadata number and
+#    nothing else. Metal writes them before the instructions, so that these exist is checked at the function's end.
+#  - A global's attachment may name a debug-info record.
+diff --git a/crates/metal2vulkan-air/src/abi/module.rs b/crates/metal2vulkan-air/src/abi/module.rs
+--- a/crates/metal2vulkan-air/src/abi/module.rs
++++ b/crates/metal2vulkan-air/src/abi/module.rs
+@@ -88,6 +88,10 @@ pub(super) fn decode(
+                 Location::metadata(Some(diag(name)), None, None),
+             )));
+         }
++        // The compile units of debug info, which every other part of decode drops too.
++        if name == b"llvm.dbg.cu" {
++            continue;
++        }
+         let kind = NAMED
+             .iter()
+             .find(|(s, _)| s.as_bytes() == name)
+@@ -394,8 +398,8 @@ fn plain_signature(n: &mut Ops<'_>, site: &Site) -> Result<LinkageSignature, Err
+ }
+ 
+ /// `!llvm.module.flags`: `!{i32 <behavior>, !"<key>", <value>}`. The `air.max_*` limits are
+-/// decoded; `wchar_size`, `frame-pointer`, and `SDK Version` are LLVM's and carry nothing the
+-/// translation reads; `air.workaround.sampler_state_variable_length_encoding` (an `i1`) names the
++/// decoded; `wchar_size`, `frame-pointer`, `SDK Version`, `Dwarf Version`, and `Debug Info
++/// Version` are LLVM's and carry nothing the translation reads; `air.workaround.sampler_state_variable_length_encoding` (an `i1`) names the
+ /// form of the module's constexpr sampler words, which each `air.sampler_state` global's own type
+ /// states; any other flag is unknown.
+ fn module_flags(
+@@ -418,7 +422,8 @@ fn module_flags(
+             b"air.max_textures" => &mut l.max_textures,
+             b"air.max_read_write_textures" => &mut l.max_read_write_textures,
+             b"air.max_samplers" => &mut l.max_samplers,
+-            b"wchar_size" | b"frame-pointer" | b"SDK Version" => {
++            b"wchar_size" | b"frame-pointer" | b"SDK Version" | b"Dwarf Version"
++            | b"Debug Info Version" => {
+                 n.next(key)?;
+                 n.finish()?;
+                 continue;
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2460,6 +2460,37 @@ fn module_level_metadata_decodes() {
+     assert_eq!(abi.producer, Some(DiagName::new("producer")));
+ }
+ 
++/// Debug information states nothing about the program: its compile units and its module flags are
++/// skipped, and a flag that is not one of LLVM's is unknown still.
++#[test]
++fn debug_information_is_skipped() {
++    let plain = module_with(|b| {
++        let v = node(b, &[I(2), I(8), I(0)]);
++        b.named_md("air.version", &[v]);
++    })
++    .unwrap();
++    let flags = |extra: &'static str| {
++        module_with(move |b| {
++            let v = node(b, &[I(2), I(8), I(0)]);
++            b.named_md("air.version", &[v]);
++            let unit = b.md(Md::Debug);
++            b.named_md("llvm.dbg.cu", &[unit]);
++            let dwarf = node(b, &[I(7), S("Dwarf Version"), I(4)]);
++            let version = node(b, &[I(2), S(extra), I(3)]);
++            b.named_md("llvm.module.flags", &[dwarf, version]);
++        })
++    };
++    assert_eq!(flags("Debug Info Version").unwrap(), plain);
++    expect_abi(flags("Debug Info Versions"), AbiError::UnknownKey);
++    expect_abi(
++        module_with(|b| {
++            let unit = b.md(Md::Debug);
++            b.named_md("llvm.dbg.cus", &[unit]);
++        }),
++        AbiError::UnknownKey,
++    );
++}
++
+ #[test]
+ fn gl_compiler_metadata_decodes() {
+     let abi = module_with(|b| {
+@@ -2510,7 +2541,7 @@ fn closed_module_level_sets() {
+     // Unknown module flag.
+     expect_abi(
+         module_with(|b| {
+-            let n = node(b, &[I(1), S("Debug Info Version"), I(3)]);
++            let n = node(b, &[I(1), S("PIC Level"), I(2)]);
+             b.named_md("llvm.module.flags", &[n]);
+         }),
+         AbiError::UnknownKey,
+diff --git a/crates/metal2vulkan-air/src/bitcode/function.rs b/crates/metal2vulkan-air/src/bitcode/function.rs
+--- a/crates/metal2vulkan-air/src/bitcode/function.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function.rs
+@@ -40,8 +40,8 @@
+ //! operands. A declaration whose own type is not the intrinsic's signature binds no call:
+ //! [`IntrinsicError::DeclaredSignatureMismatch`] names that declaration, at the function whose
+ //! body calls it, so the report says which spelling of the operation was read and where. Calls to the markers `llvm.lifetime.*`, `llvm.assume`, and
+-//! `llvm.experimental.noalias.scope.decl` are dropped: their operands are read and checked (the
+-//! last one's `metadata` operand must name metadata), they take a record number, which
++//! `llvm.experimental.noalias.scope.decl`, and to the debug-info intrinsics `llvm.dbg.*`, are
++//! dropped: their operands are read and checked (a `metadata` operand must name metadata), they take a record number, which
+ //! attachments refer to, but no instruction. So is a call of the one inline assembly MSL accepts,
+ //! `asm sideeffect "", ""` of type `void ()`, which assembles to nothing (`executes_nothing`); a
+ //! call of any other inline assembly stays an indirect call through its constant. Metadata
+@@ -173,6 +173,7 @@ pub(crate) fn decode(
+         block_start: 0,
+         forward: Vec::new(),
+         local_md: Arena::new(),
++        md_values: 0,
+         bb_names: Vec::new(),
+         param_names: Vec::new(),
+         consts_seen: false,
+@@ -239,6 +240,9 @@ struct FnDecoder {
+     forward: Vec<(u32, TypeId)>,
+     /// The function's own metadata, ids from the module's metadata count.
+     local_md: Arena<MdId, Md>,
++    /// One past the greatest value number the function's metadata names. LLVM writes that metadata
++    /// before the instructions, so the instructions are checked to exist once all are read.
++    md_values: u32,
+     bb_names: Vec<(u32, Sym)>,
+     param_names: Vec<Option<Sym>>,
+     consts_seen: bool,
+@@ -388,9 +392,12 @@ impl FnDecoder {
+             local,
+             module_count,
+             local_md,
++            md_values,
++            next,
+             ..
+         } = self;
+-        let (local, module_count) = (&*local, *module_count);
++        let (local, module_count, next) = (&*local, *module_count, *next);
++        let named_values = std::cell::Cell::new(*md_values);
+         let consts = &*cx.consts;
+         let (bc_types, values) = (cx.bc_types, cx.values);
+         let value = |ty: u64, id: u64| -> MdValue {
+@@ -402,6 +409,13 @@ impl FnDecoder {
+             };
+             match lookup(values, consts, module_count, local, id) {
+                 Some((Value::Const(c), t)) if t == want => MdValue::Const(c),
++                None if id >= next => match id.checked_add(1) {
++                    Some(end) => {
++                        named_values.set(named_values.get().max(end));
++                        MdValue::Local
++                    }
++                    None => MdValue::Bad,
++                },
+                 Some((Value::Const(_), _)) | None => MdValue::Bad,
+                 Some(_) => MdValue::Local,
+             }
+@@ -414,6 +428,7 @@ impl FnDecoder {
+             legacy: None,
+         };
+         metadata::decode(s, &mut mcx, &value, &|_| false, m)?;
++        *md_values = named_values.get();
+         if !named.is_empty() {
+             return Err(s.malformed(METADATA_BLOCK, METADATA_NAMED_NODE));
+         }
+@@ -1690,6 +1705,9 @@ impl FnDecoder {
+         {
+             return Err(s.malformed(B, FUNC_DECLAREBLOCKS));
+         }
++        if self.md_values > self.next {
++            return Err(bad_ref());
++        }
+         // Resolve forward references; the first failure wins.
+         let limit = self.insts.len();
+         let mut failed = false;
+diff --git a/crates/metal2vulkan-air/src/bitcode/function_tests.rs b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
+--- a/crates/metal2vulkan-air/src/bitcode/function_tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/function_tests.rs
+@@ -233,6 +233,62 @@ fn a_synthetic_body_decodes_every_part() {
+     assert!(text.contains("phi"), "{text}");
+ }
+ 
++/// `define void @k(i32 %n)` whose body is `%2 = add i32 %n, %n`, `ret void`, built with debug
++/// information: a `METADATA` block before the instructions that names `%n` and value `named` (an
++/// instruction not yet read), and calls of `@llvm.dbg.value(metadata, metadata, metadata)` with
++/// metadata `operand` around the add.
++fn with_debug_information(named: u64, operand: u64) -> Result<ModuleTables, Error> {
++    // Types 0 `i32`, 1 `void`, 2 `metadata`, 3 `void (i32)`, 4 `void (metadata x 3)`. Values 0
++    // `@k`, 1 `@llvm.dbg.value`, 2 `%n`, 3 the add. Module metadata: 0 a location.
++    decode(&stream(2, 0, b"kllvm.dbg.value", |w| {
++        block(
++            w,
++            codes::TYPE_BLOCK,
++            &[
++                (1, vec![5]),
++                (7, vec![32]),
++                (2, vec![]),
++                (16, vec![]),
++                (21, vec![0, 1, 0]),
++                (21, vec![0, 1, 2, 2, 2]),
++            ],
++        );
++        w.unabbrev(8, &[0, 1, 3, 0, 0, 0, 0, 0, 0]);
++        w.unabbrev(8, &[1, 14, 4, 0, 1, 0, 0, 0, 0]);
++        block(w, codes::METADATA_BLOCK, &[(7, vec![0, 1, 1, 0, 0, 0])]);
++        w.enter(u64::from(codes::FUNCTION_BLOCK), 4);
++        w.unabbrev(1, &[1]);
++        // Metadata 1 `i32 %n`, 2 `i32 <named>`.
++        let values = [(2, vec![0, 2]), (2, vec![0, named])];
++        block(w, codes::METADATA_BLOCK, &values);
++        let call = |next: u64, md: u64| {
++            let operands = [rel(next, 1), rel(next, md), rel(next, 0), rel(next, 0)];
++            [[0, 1 << 15, 4].as_slice(), &operands].concat()
++        };
++        w.unabbrev(34, &call(3, 1));
++        w.unabbrev(2, &[rel(3, 2), rel(3, 2), 0]);
++        w.unabbrev(34, &call(4, operand));
++        w.unabbrev(10, &[]);
++        w.end();
++    }))
++}
++
++/// Calls of the debug-info intrinsics leave nothing, whether they name an argument or an
++/// instruction that follows the metadata; what they name must exist.
++#[test]
++fn debug_information_leaves_the_body_alone() {
++    let t = with_debug_information(3, 2).unwrap();
++    let kinds: Vec<_> = body_of(&t).insts.values().map(|i| i.kind.opcode()).collect();
++    assert_eq!(kinds, vec![crate::ir::Opcode::BinOp, crate::ir::Opcode::Ret]);
++    verify_module_level(&t).unwrap();
++    for named in [4, u64::from(u32::MAX), 1 << 32] {
++        let e = with_debug_information(named, 2).unwrap_err();
++        assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadValueRef), "{named}");
++    }
++    let e = with_debug_information(3, 3).unwrap_err();
++    assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadMetadata));
++}
++
+ #[test]
+ fn bodies_decode_deterministically() {
+     let bytes = good();
+@@ -637,18 +693,13 @@ fn function_metadata_continues_the_module_numbering() {
+         // Function metadata does not leak into the module.
+         assert_eq!(t.parts.metadata.len(), 6);
+     }
+-    // A reference past the function's metadata, and `LocalAsMetadata` of an argument.
++    // A reference past the function's metadata.
+     let e = with_md(&[(3, vec![11])], 7).unwrap_err();
+     assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadMetadata), "{e}");
+-    let e = with_md(&[(2, vec![0, 5])], 7).unwrap_err();
+-    assert_eq!(
+-        unsupported_feature(&e),
+-        Some(&Feature::BitcodeRecord {
+-            block: codes::METADATA_BLOCK,
+-            code: 2
+-        }),
+-        "{e}"
+-    );
++    // `LocalAsMetadata` of an argument takes a number, and is no loop's node.
++    with_md(&[(2, vec![0, 5]), (5, vec![10, 7])], 9).unwrap();
++    let e = with_md(&[(2, vec![0, 5])], 8).unwrap_err();
++    assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadMetadata), "{e}");
+ }
+ 
+ /// How a module spells its `llvm.lifetime.*` declarations.
+diff --git a/crates/metal2vulkan-air/src/bitcode/metadata.rs b/crates/metal2vulkan-air/src/bitcode/metadata.rs
+--- a/crates/metal2vulkan-air/src/bitcode/metadata.rs
++++ b/crates/metal2vulkan-air/src/bitcode/metadata.rs
+@@ -6,7 +6,8 @@
+ //! block (LLVM writes metadata reachable from only one function there): its ids continue after
+ //! the module's, it is decoded into a separate arena with that base, and it is dropped with the
+ //! function once its attachments are typed. Debug-info records are kept as [`Md::Debug`]
+-//! leaves only so numbering stays aligned with the bitcode. Instruction attachment kinds are
++//! leaves only so numbering stays aligned with the bitcode, and so are a function's own arguments
++//! and instructions as metadata, which only debug info names. Instruction attachment kinds are
+ //! resolved from the two stable LLVM kind names the IR keeps (`llvm.loop`, `range`).
+ //!
+ //! Deviation (which lists only `INDEX_OFFSET`, `INDEX`, and debug info as skippable here):
+@@ -14,7 +15,7 @@
+ //! declaration attachments and LLVM writes them for any module whose globals carry metadata (e.g.
+ //! debug info, which the spec already tolerates). The check requires `[value id, (kind id, node
+ //! id)+]`, the value to be a module global or function, and each attached id to name a metadata
+-//! node once the block ends. Kind ids are not checked: the IR keeps no attachment kinds on globals.
++//! node or a debug-info record once the block ends. Kind ids are not checked: the IR keeps no attachment kinds on globals.
+ 
+ use super::codes::*;
+ use super::stream::Stream;
+@@ -76,7 +77,8 @@ impl LegacyMd {
+ pub(crate) enum MdValue {
+     /// A constant of the requested type.
+     Const(ConstId),
+-    /// A function-local argument or instruction (`LocalAsMetadata`), which the IR does not model.
++    /// A function-local argument or instruction (`LocalAsMetadata`): an operand of debug info, which
++    /// the IR does not keep.
+     Local,
+     /// The legacy pair refers to a raw metadata id or represents a null tuple operand.
+     Metadata,
+@@ -167,7 +169,7 @@ pub(crate) fn decode(
+                 let v = s.op(B, code, 1)?;
+                 match value(ty, v) {
+                     MdValue::Const(c) => push(s, cx, Md::Value(c), m),
+-                    MdValue::Local => Err(s.unsupported(Feature::BitcodeRecord { block: B, code })),
++                    MdValue::Local => push(s, cx, Md::Debug, m),
+                     MdValue::Bad | MdValue::Metadata | MdValue::Null => {
+                         Err(s.err(BitcodeError::BadValueRef))
+                     }
+@@ -222,7 +224,7 @@ pub(crate) fn decode(
+     }
+     for &id in &attached {
+         m.tick(1)?;
+-        if !matches!(cx.metadata.get(id), Some(Md::Node { .. })) {
++        if !matches!(cx.metadata.get(id), Some(Md::Node { .. } | Md::Debug)) {
+             return Err(s.err(BitcodeError::BadMetadata));
+         }
+     }
+diff --git a/crates/metal2vulkan-air/src/bitcode/tests.rs b/crates/metal2vulkan-air/src/bitcode/tests.rs
+--- a/crates/metal2vulkan-air/src/bitcode/tests.rs
++++ b/crates/metal2vulkan-air/src/bitcode/tests.rs
+@@ -1205,6 +1205,12 @@ fn global_attachments_are_checked_and_dropped() {
+         let e = attach(vec![0, 0, md]).unwrap_err();
+         assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadMetadata));
+     }
++    // A variable's or a function's debug information (here a location, metadata 4) is no node.
++    let t = with_body(|w| {
++        let location = (7, vec![0, 1, 1, 0, 0, 0]);
++        block(w, codes::METADATA_BLOCK, &[location, (ATTACH, vec![0, 0, 4])]);
++    });
++    assert!(t.is_ok(), "{t:?}");
+     // No pairs, or an unpaired kind.
+     for ops in [vec![], vec![0], vec![0, 0]] {
+         let e = attach(ops).unwrap_err();
+diff --git a/crates/metal2vulkan-air/src/intrinsics/llvm.rs b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/llvm.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+@@ -306,6 +306,9 @@ pub enum Dropped {
+     Prefetch,
+     /// `llvm.experimental.noalias.scope.decl`: a noalias scope declaration for alias analysis.
+     NoAliasScopeDecl,
++    /// `llvm.dbg.declare`, `llvm.dbg.value`, `llvm.dbg.assign`, `llvm.dbg.label`, and
++    /// `llvm.dbg.addr`: where a debugger finds a variable or a label of the source.
++    DebugInfo,
+     /// `llvm.agx3.yield`: `void (i16 n)`, the calling thread pausing for a time that grows with
+     /// `n` (the backoff of a spin loop; the refinement). Measured on an M3 Max and an M4: it reads
+     /// and writes nothing (every word of a kernel that yields between its arithmetic, stores and
+@@ -371,6 +374,11 @@ pub(super) const BASES: &[(&str, Base)] = &[
+         "experimental.noalias.scope.decl",
+         Base::Drop(Dropped::NoAliasScopeDecl),
+     ),
++    ("dbg.declare", Base::Drop(Dropped::DebugInfo)),
++    ("dbg.value", Base::Drop(Dropped::DebugInfo)),
++    ("dbg.assign", Base::Drop(Dropped::DebugInfo)),
++    ("dbg.label", Base::Drop(Dropped::DebugInfo)),
++    ("dbg.addr", Base::Drop(Dropped::DebugInfo)),
+ ];
+ 
+ /// The marker family an `llvm.*` symbol name belongs to when decode drops its calls, judged from
+@@ -608,6 +616,14 @@ pub(super) fn parse(
+                         params.len() == 1 && matches!(types.get(param(0)?), Some(Type::Metadata)),
+                     )?;
+                 }
++                // `void (metadata...)`: one operand for a label, three or more for a variable.
++                Dropped::DebugInfo => {
++                    count(0)?;
++                    check(!params.is_empty())?;
++                    for i in 0..params.len() {
++                        check(matches!(types.get(param(i)?), Some(Type::Metadata)))?;
++                    }
++                }
+                 // `void (i16)`: the operand sets only the delay.
+                 Dropped::AgxYield => {
+                     count(0)?;
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -949,6 +949,29 @@ fn markers_are_dropped() {
+         classify(b"llvm.experimental.noalias.scope.decl", sym(), decl, &t).unwrap(),
+         DeclClass::Drop(Dropped::NoAliasScopeDecl)
+     );
++    // The debug-info intrinsics take metadata alone: one operand for a label, three for a variable.
++    let word = t.intern(Type::Int(32), m).unwrap();
++    let mut debug = |name: &[u8], params: Vec<_>| {
++        let params = params.into_boxed_slice();
++        let vararg = false;
++        let decl = t.intern(Type::Function { ret, params, vararg }, m).unwrap();
++        classify(name, sym(), decl, &t).unwrap()
++    };
++    for (name, params) in [
++        ("llvm.dbg.declare", 3),
++        ("llvm.dbg.value", 3),
++        ("llvm.dbg.addr", 3),
++        ("llvm.dbg.assign", 6),
++        ("llvm.dbg.label", 1),
++    ] {
++        assert_eq!(
++            debug(name.as_bytes(), vec![md; params]),
++            DeclClass::Drop(Dropped::DebugInfo),
++            "{name}"
++        );
++        assert_eq!(debug(name.as_bytes(), vec![]), DeclClass::Mismatch);
++        assert_eq!(debug(name.as_bytes(), vec![md, word]), DeclClass::Mismatch);
++    }
+     // `lifetime.start.i64(i64)` is not a lifetime marker's shape.
+     assert_eq!(
+         llvm("llvm.lifetime.start.i64", void, &[i64s]),
+@@ -976,7 +999,7 @@ fn markers_are_dropped() {
+         );
+     }
+     let bases: Vec<&str> = BASES.iter().map(|(n, _)| *n).collect();
+-    assert_eq!(bases.len(), 33);
++    assert_eq!(bases.len(), 38);
+ }
+ 
+ #[test]
