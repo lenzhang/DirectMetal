@@ -3976,6 +3976,10 @@ bool Engine::desktop_tiles() const
 {
     return (state_->arena->device.flags & NativeAdrenoDeviceDesktopTiles) != 0;
 }
+bool Engine::scaled_tiles() const
+{
+    return (state_->arena->device.flags & NativeAdrenoDeviceScaledTiles) != 0;
+}
 
 Backend Engine::backend() const { return state_->backend; }
 ShaderCacheStats Engine::shader_cache_stats() const

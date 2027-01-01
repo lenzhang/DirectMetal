@@ -515,6 +515,7 @@ public:
     bool supports_raytracing() const;
     // The kernel's word, for the life of this connection: the desktop's surfaces hold UBWC tiles, and the display reads them so.
     bool desktop_tiles() const;
+    bool scaled_tiles() const;
     Backend backend() const;
     DeviceStatus device_status() const;
     CacheStats cache_stats() const;

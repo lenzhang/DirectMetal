@@ -54,6 +54,8 @@ static BufferHandle tryImportMetal(void* address, size_t length, IOSurfaceID, st
 static uint32_t compressionType;
 static bool desktopTiles;   // the switch, the same for both ends (GopDesktopTiles.h)
 static bool directDesktopTiles() { return desktopTiles; }
+static bool scaledTiles = true;   // false: a kernel that reads a scaled desktop as rows
+static bool directScaledTiles() { return scaledTiles; }
 extern "C" uint32_t testCompressionType(IOSurfaceRef, size_t plane) { return plane ? 0 : compressionType; }
 #define IOSurfaceGetCompressionTypeOfPlane testCompressionType
 #include "../../c179/direct/DirectSurface.inc"
@@ -147,6 +149,57 @@ static void desktop()
     CFRelease(surface);
 }
 
+// The desktop of a display mode of another size: what Direct lays out is what the display hands to the DPU, at every size. The room is
+// Apple's for a lossless surface of that size, in whole 16 KiB pages (CoreVideo's '&BGA' on this Mac: for 3200x2136 that gives the
+// 27983872 bytes of the tablet's own). UBWC pads more than Apple's blocks do, so some sizes do not fit in it and stay rows.
+static void scaledDesktops()
+{
+    compressionType = 2;
+    struct Case { size_t width, height, room; uint64_t flags, data; uint32_t flagPitch, pitch; bool fits; };
+    for (const Case& c : {Case{3600, 2403, 35340288, 155648, 35254272, 256, 14592, false}, {2800, 1869, 21233664, 94208, 21086208, 192, 11264, true},
+                          {2400, 1602, 15777792, 81920, 15720448, 192, 9728, false}, {2000, 1335, 10895360, 45056, 11010048, 128, 8192, false}}) {
+        const size_t need = c.flags + c.data, rowPitch = c.width * 4;
+        CHECK((need <= c.room) == c.fits);
+        for (const bool told : {true, false})
+            for (const size_t allocation : {c.room, need, need - 1}) {
+                scaledTiles = told;
+                auto surface = makeSurface('&BGA', c.width, c.height, rowPitch, allocation);
+                const auto pixels = directSurfacePixels(surface);
+                const auto span = planeSpan(surface, 0, describe(c.width, c.height));
+                CHECK(pixels.compressed() == (told && allocation >= need) && !span.error);
+                if (!pixels.compressed()) {   // rows, whatever the display would read from a surface with the marker
+                    CHECK(span.pitch == rowPitch && span.length == rowPitch * c.height && !span.offset);
+                    CHECK(!told || displayed(surface).layout == gopdirect::Layout::linear);
+                    const char* error = nullptr;
+                    CHECK(importSurface(nil, surface, error) && !IOSurfaceCopyValue(surface, CFSTR(SurfaceUbwcValueKeyLiteral)));
+                    CFRelease(surface);
+                    continue;
+                }
+                tex::TextureSpec spec{};
+                spec.format = tex::Format::bgra8_unorm;
+                spec.width = uint32_t(c.width);
+                spec.height = uint32_t(c.height);
+                spec.linear_import = tex::LinearImport{span.pitch, span.offset, IOSurfaceGetPixelFormat(surface), 0, false, true};
+                const auto image = directSurfaceTiles(spec, pixels);   // throws if Direct's own layout is another one
+                const auto& m = image.mips().front();
+                CHECK(m.flag_offset == 0 && m.flag_pitch == c.flagPitch && m.flag_slice_bytes == c.flags && m.offset == c.flags &&
+                      m.row_pitch == c.pitch && m.slice_bytes == c.data && image.size_bytes() == need && span.length == need);
+                const auto shown = displayed(surface);
+                const auto plane = gopdirect::compressedPlane(shown, 1);
+                CHECK(plane.modifier == 0x0500000000000001ull && shown.offset == m.offset && shown.rowBytes == m.row_pitch &&
+                      plane.metaStride == m.flag_pitch && plane.metaBytes == m.flag_slice_bytes && plane.dataBytes == m.slice_bytes);
+                CHECK(planeSpan(surface, 0, describe(c.width, c.height - 1)).error);
+                const char* error = nullptr;
+                CHECK(importSurface(nil, surface, error) != nil);
+                const void* marked = IOSurfaceCopyValue(surface, CFSTR(SurfaceUbwcValueKeyLiteral));
+                CHECK(marked != nullptr);
+                if (marked) CFRelease(marked);
+                CFRelease(surface);
+            }
+    }
+    scaledTiles = true;
+}
+
 static void rows()   // whatever else carries a compression type keeps its rows, at both ends
 {
     compressionType = 2;
@@ -166,6 +219,7 @@ int main()
 {
     @autoreleasepool {
         desktop();
+        scaledDesktops();
         rows();
         std::printf("direct IOSurface: %s: %u checks, %u failed\n", failures ? "FAIL" : "PASS", checks, failures);
     }
