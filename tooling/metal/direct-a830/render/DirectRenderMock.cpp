@@ -205,8 +205,15 @@ std::vector<View> with_pinned(std::vector<View> views, std::map<uint64_t, Object
     }
     NativeAdrenoSubmitCommands commands;
     NativeAdrenoDecodeSubmitJob(record, head, commands);
-    for (uint32_t i = 0; i < commands.buffer_count; ++i)
-        add(commands.buffers[i].handle);
+    for (uint32_t i = 0; i < commands.buffer_count; ++i) {
+        const auto& ib = commands.buffers[i];
+        add(ib.handle);
+        // The manifest names a BO for a store of the job, and the commands may be in the same one: the kext does not look for
+        // an IB in the manifest.
+        const auto found = objects.find(ib.handle);
+        if (found != objects.end() && found->second.address && !find(views, ib.iova, ib.bytes, read))
+            views.push_back({found->second.address, found->second.bytes, read, &found->second, true});
+    }
     return views;
 }
 

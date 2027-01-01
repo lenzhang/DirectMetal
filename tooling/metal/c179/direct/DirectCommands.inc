@@ -529,6 +529,16 @@ struct DirectHeapCBMatch {
 - (BOOL)loadURL:(NSURL*)url error:(NSError**)error;
 @end
 
+// What Metal tells the blocks of addSynchronizationNotification:, its own structure.
+struct DirectSynchronization {
+    enum Kind : uint32_t { Barrier, EncoderEnd, Commit, Abandoned } kind;
+    uint64_t scope = 0;                                          // a barrier's: a scope or a list of resources
+    const id<MTLResource> __unsafe_unretained* resources = nullptr;
+    uint64_t count = 0;
+};
+static_assert(sizeof(DirectSynchronization) == 32 && offsetof(DirectSynchronization, scope) == 8);
+using DirectSynchronizationHandler = BOOL (^)(id<MTLCommandBuffer>, const DirectSynchronization*);
+
 @interface NAMDirectCommandBuffer : NAMDirectObject <MTLCommandBuffer> {
 @public
     bool _heapTracked;
@@ -573,6 +583,7 @@ struct DirectHeapCBMatch {
 // Stage-boundary counter sampling of the encoder just begun (pass descriptor attachments).
 - (void)beginPassSampling:(std::shared_ptr<DirectPassSampling>)sampling;
 - (void)closePassSampling __attribute__((objc_direct));
+- (void)synchronizes:(const DirectSynchronization&)point __attribute__((objc_direct));
 - (void)retainResource:(id)resource usage:(MTLResourceUsage)usage;
 - (void)holdReference:(id)object;
 - (void)trackRange:(const DirectRange&)range write:(bool)write __attribute__((objc_direct));
@@ -1893,6 +1904,7 @@ struct DirectCallbacks {
     DirectCallbacks _completedCalls;
     NSMutableArray<void (^)(void)>* _presents;
     dispatch_group_t _scheduled;
+    NSMutableArray<DirectSynchronizationHandler>* _synchronizationHandlers;
     dispatch_group_t _schedulePredecessor;
     bool _scheduleNotificationPending;
     dispatch_group_t _done;
@@ -2016,6 +2028,7 @@ struct DirectCallbacks {
     if (_status < MTLCommandBufferStatusCommitted) {
         [self tell:_scheduledCalls];
         [self tell:_completedCalls];
+        [self synchronizes:{DirectSynchronization::Abandoned}];
     }
 }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -3318,6 +3331,43 @@ void DirectComputeTask::run()
     if (handler && ![self add:handler to:_completedCalls waiter:NO])
         [self tellCompleted:^{ handler(self); }];
 }
+// Metal calls these blocks, in the order they were added and on the encoding thread, at each point that ends work of
+// this buffer; a block that returns YES is done. At a commit they run before the buffer takes its place in the queue, so
+// what a block commits goes first. MetalFX's neural temporal scaler encodes its network's command buffers there, and
+// those signal the events this buffer waits for.
+- (void)addSynchronizationNotification:(DirectSynchronizationHandler)handler
+{
+    if (!handler)
+        return;
+    @synchronized(self) {
+        if (!_synchronizationHandlers)
+            _synchronizationHandlers = [NSMutableArray array];
+        [_synchronizationHandlers addObject:handler];
+    }
+}
+- (void)synchronizes:(const DirectSynchronization&)point
+{
+    if (!_synchronizationHandlers)
+        return;
+    for (NSUInteger next = 0;;) {
+        DirectSynchronizationHandler handler;
+        @synchronized(self) {
+            if (next >= _synchronizationHandlers.count) {
+                if (point.kind == DirectSynchronization::Commit)
+                    _synchronizationHandlers = nil;
+                return;
+            }
+            handler = _synchronizationHandlers[next];
+        }
+        if (!handler(self, &point)) {
+            ++next;
+            continue;
+        }
+        @synchronized(self) {
+            [_synchronizationHandlers removeObjectAtIndex:next];
+        }
+    }
+}
 // Immutable once the commit has been published under the queue lock.
 // In particular, this accessor must not take the command-buffer lock.
 - (BOOL)singleCompute { return _singleCompute; }
@@ -4151,6 +4201,7 @@ struct DirectTaskResult {
 - (void)commitAndHold { [self commit]; }
 - (void)commit
 {
+    [self synchronizes:{DirectSynchronization::Commit}];
     bool registerCB = false;
     std::weak_ptr<DirectCommandResidency> traceResidencyWeak;
     // Keeps what the commit looks at until the lock is free: the last reference to a texture can run a deallocator of
@@ -4743,6 +4794,7 @@ struct DirectConversion {
         [self fail:@"Direct encoder already ended"];
         return NO;
     }
+    [_commandBuffer synchronizes:{DirectSynchronization::EncoderEnd}];
     _ended = YES;
     if (_recordId)
         directRecordOp(_recordId, "end", {});
@@ -5657,6 +5709,7 @@ static std::shared_ptr<native::ArgumentResources> directArgumentResources(NAMDir
         [self fail:@"Direct encoder already ended"];
         return;
     }
+    [self.commandBuffer synchronizes:{DirectSynchronization::Barrier, scope}];
     _barrier |= scope != 0;
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained[])resources count:(NSUInteger)count
@@ -5665,6 +5718,7 @@ static std::shared_ptr<native::ArgumentResources> directArgumentResources(NAMDir
         [self fail:@"Direct encoder already ended"];
         return;
     }
+    [self.commandBuffer synchronizes:{DirectSynchronization::Barrier, 0, resources, count}];
     if (!count)
         return;
     if (!resources) {
