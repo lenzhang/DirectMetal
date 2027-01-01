@@ -7824,6 +7824,68 @@ void fragment_subgroups(std::span<const uint8_t> library)
     }
 }
 
+// A pass that samples its own color attachment (W-571, GitHub #44): PencilKit keeps the finished strokes of a page in one
+// compressed texture, and each of its draws binds that texture as attachment 0 and samples it, with a render-target
+// barrier between the draws. In SYSMEM such a draw is ordered as framebuffer fetch is, whether or not the application
+// gave a barrier; a draw that samples another texture is not, and the stream's end leaves no order behind.
+void sampled_attachment_order(std::span<const uint8_t> library)
+{
+    Fixture f;
+    const auto program = f.engine.create_render_pipeline(
+        pipeline(library, "quad_vs", "textured_fs", rop::PixelFormat::BGRA8Unorm));
+    const auto layout = tex::TextureLayout::create({.format = tex::Format::bgra8_unorm, .mode = tex::LayoutMode::ubwc,
+                                                    .width = 1024, .height = 768});
+    const auto& mip = layout.mips().front();
+    require(mip.mode == tex::LayoutMode::ubwc && mip.flag_slice_bytes, "the sampled attachment is compressed");
+    const auto kept = f.engine.allocate(layout.size_bytes());
+    const auto plain = tex::TextureLayout::create({.format = tex::Format::bgra8_unorm, .width = 16, .height = 16});
+    const auto other = f.engine.allocate(plain.size_bytes());
+    const auto vs_zero = buffer(f.engine, std::array{0.f, 0.f, 0.f, 0.f});
+    const auto tint = buffer(f.engine, std::array{1.f, 1.f, 1.f, 1.f});
+    const auto sc = GRAS_SC_CNTL(A8XX).reg;
+    const auto mode_of = [&](const Registers& regs) {
+        return (regs.at(sc) & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >> A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT;
+    };
+    constexpr std::array samples_own{false, true, true, false, true};
+    for (const bool prefer_gmem : {false, true})
+        for (const bool barriers : {false, true}) {
+            RenderPass pass{.width = 1024, .height = 768, .prefer_gmem = prefer_gmem};
+            pass.colors[0] = color(kept, mip.row_pitch);
+            pass.colors[0]->load = tiler::LoadAction::Load;
+            pass.colors[0]->backing = {.storage = {kept, mip.offset, mip.slice_bytes}, .row_pitch = mip.row_pitch,
+                .layer_stride = layout.layer_stride(0), .tiled = true,
+                .flags = SurfaceFlags{{kept, mip.flag_offset, mip.flag_slice_bytes}, mip.flag_pitch,
+                                      layout.flag_layer_stride()}};
+            RenderEncoder encoder(pass);
+            f.bind(encoder, program);
+            encoder.vertex().buffers[1] = {vs_zero};
+            encoder.fragment().buffers[4] = {tint};
+            encoder.fragment().samplers[0] = tex::SamplerSpec{};
+            for (const bool own : samples_own) {
+                encoder.set_texture(RenderStage::Fragment, 0,
+                                    own ? SampledTexture{{kept}, layout, {}} : SampledTexture{{other}, plain, {}});
+                encoder.draw({.primitive = vfd::PrimitiveType::TriangleStrip, .vertex_count = 4, .instance_count = 1});
+                if (barriers)
+                    encoder.memory_barrier(PIANO_RENDER_BARRIER_RENDER_TARGETS);
+            }
+            const auto commands = f.engine.encode(encoder);
+            require(commands.streams().size() == 1, "one stream");
+            const auto& frame = commands.streams().front();
+            require(frame.mode == Mode::Sysmem, "a pass that samples its attachment runs in SYSMEM");
+            const auto draws = draw_registers(frame);
+            require(draws.size() == samples_own.size(), "sampled attachment draw count");
+            for (size_t i = 0; i < draws.size(); ++i)
+                require(mode_of(draws[i]) == uint32_t(samples_own[i] ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH),
+                        samples_own[i] ? "a draw that samples its own attachment is ordered" :
+                                         "a draw that samples another texture is not ordered");
+            Registers last;
+            for (const auto& packet : packets(frame.rendering))
+                record(last, packet);
+            require(mode_of(last) == uint32_t(NO_FLUSH), "the end of the stream resets the order");
+            f.submit(commands);
+        }
+}
+
 // A storage texture store is a shader write (review of the D14 commits, finding 1): a later draw of the same pass
 // that samples the texture runs after the store reaches memory, and a later encoder does not merge into the
 // writer's pass. Draw 0 stores into BGRA8 texture I (storage_write_fs), draw 1 samples I (textured_fs). The pass
@@ -18996,6 +19058,7 @@ int main(int argc, char* argv[])
             else if (scenario == "fbf-selfcheck") fbf_selfcheck(library);
             else if (scenario == "pending-write-sync") pending_write_sync(library);
             else if (scenario == "import-alias-sync") import_alias_sync(library);
+            else if (scenario == "sampled-attachment-order") sampled_attachment_order(library);
             else if (scenario == "fbf-upper-word") framebuffer_fetch_upper_word(library);
             else if (scenario == "fbf-wait-set") fbf_wait_set(library);
             else if (scenario == "fbf-pixel-correctness") fbf_pixel_correctness(argv[2], library);

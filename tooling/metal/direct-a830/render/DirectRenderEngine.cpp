@@ -3044,6 +3044,7 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
     ColorWriteTracker color_writes;
     uint32_t chunk_fbf_draws = 0, chunk_sysmem_flushes = 0, chunk_clear_invalidates = 0;
     uint32_t chunk_gmem_invalidates = 0, chunk_general_discharges = 0, chunk_elided = 0;
+    bool ordered = false; // whether the draw at hand reads the pass's own attachments
     std::optional<uint32_t> previous_lrz;
     int32_t open_visibility_slot = -1;
     size_t fitting_draws = 0;
@@ -3265,7 +3266,12 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
                 for (const auto& view : *draw.recorded->reachable)
                     written.push_back(commands.access(view, write).allocation.get());
         }
-        stream.order_attachments(reads_own_attachments);
+        // A draw that samples an attachment of its own pass reads what earlier primitives wrote, as framebuffer fetch does.
+        // In SYSMEM a compressed attachment is two buffers, texels and flags: unless the draw's primitives are ordered, one of
+        // them can reach memory without the other, and the draw then reads, or writes back, blocks that lost their content.
+        // Turnip sets the same mode for its feedback loops (tu6_emit_prim_mode_sysmem).
+        ordered = reads_own_attachments || feedback;
+        stream.order_attachments(ordered);
         if (reads_own_attachments && fbf_trace_enabled())
             uploads.log_input_attachments(i);
         if (trace && trace->matches(pipeline.vertex_name, pipeline.fragment_name)) {
@@ -3384,14 +3390,14 @@ void lower_draws(Device& device, EncodeScratch& scratch, a830::detail::WordStrea
         open_visibility_slot = -1;
     }
     if (!binning) {
-        // Two reasons to discharge here, and they take different shapes. A fetch
-        // draw leaves GRAS_SC_CNTL in a flush mode that the reset below restores
-        // and leaves the fetch path unflushed; that tail stays the bare wait it
+        // Two reasons to discharge here, and they take different shapes. A draw that
+        // reads its own attachments leaves GRAS_SC_CNTL in a flush mode that the reset
+        // below restores and leaves the read path unflushed; that tail stays the bare wait it
         // always was. A writer that nothing inside this IB consumed leaves its
         // state pending across the ICB host-replay boundary: the next replay of
         // this IB (or the next chunk) starts from whatever this one left, so the
         // clean belongs at the tail rather than at a draw that never reads it.
-        const bool tail_fetch = scans.back().input_attachments != 0;
+        const bool tail_fetch = ordered;
         const bool tail_writes = pending != PendingWrites::Clean;
         const bool tail_barrier = trailing_barrier_scope != 0;
         if (tail_barrier || tail_fetch || tail_writes) {
