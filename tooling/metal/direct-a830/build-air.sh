@@ -209,6 +209,8 @@ patches=(
   "$here/air/0093-translator-constexpr-samplers-in-tables.patch"
   # 0090's own unit test did not compile, and with it no unit test of the crate. Test code only.
   "$here/air/0094-translator-Test-compact-resident-table-runs-the-module.patch"
+  # OpenCL kernels (W-549): mul24, mad24, mad and prefetch. All of it was refused: no golden cell moves.
+  "$here/air/0095-translator-opencl-integer-and-hint-operations.patch"
 )
 standalone_patch="$here/render/standalone-stage.patch"
 ordered_attachment_patch="$lineage/translator-framebuffer-raster-order-groups.patch"
@@ -292,7 +294,8 @@ if [ ! -f "$out/translator/Cargo.toml" ] ||
   # 1967 places multi-region emulated object slots at base + WorkgroupId over ceil(threads / L) (0091).
   # 1968 translates the OpenGL renderer's discards and byte buffers (0092: two refusals become translations).
   # 1969 translates samplers in constant tables and pointers that walk tables of pointers (0093: refusals become translations).
-  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1969;/' \
+  # 1970 translates what OpenCL kernels add: mul24, mad24, mad and prefetch (0095: refusals become translations).
+  sed 's/^pub const SEMANTICS_VERSION: u32 = 1922;$/pub const SEMANTICS_VERSION: u32 = 1970;/' \
     "$stage/crates/metal2vulkan/src/cache/mod.rs" > "$stage/cache-version"
   mv "$stage/cache-version" "$stage/crates/metal2vulkan/src/cache/mod.rs"
   rm -rf "$stage/.git"

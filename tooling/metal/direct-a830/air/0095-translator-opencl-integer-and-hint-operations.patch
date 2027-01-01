@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0094.
+# Piano modification: the operations Apple's OpenCL compiler leaves in a kernel that Metal source never does: mul24 and
+# mad24, mad of floats, and prefetch.
+diff --git a/crates/metal2vulkan-air/src/canon/static_math.rs b/crates/metal2vulkan-air/src/canon/static_math.rs
+--- a/crates/metal2vulkan-air/src/canon/static_math.rs
++++ b/crates/metal2vulkan-air/src/canon/static_math.rs
+@@ -180,6 +180,8 @@ pub(super) fn int(f: MathFn, width: u8, v: &[u64]) -> Option<u64> {
+         (M::IMax3(s), &[x, y, z]) => value(s, x).max(value(s, y)).max(value(s, z)),
+         (M::MulHi(s), &[x, y]) => high(s, x, y),
+         (M::MadHi(s), &[x, y, z]) => high(s, x, y) + value(s, z),
++        (M::Mul24(_), &[x, y]) => i128::from(x.wrapping_mul(y)),
++        (M::Mad24(_), &[x, y, z]) => i128::from(x.wrapping_mul(y).wrapping_add(z)),
+         (M::MadSat(s), &[x, y, z]) if w < 64 => {
+             saturate(s, value(s, x) * value(s, y) + value(s, z))
+         }
+@@ -272,7 +274,7 @@ mod tests {
+     fn integer_functions_take_their_width_and_sign() {
+         use MathFn as M;
+         use Sign::{Signed as S, Unsigned as U};
+-        let cases: [(MathFn, u8, &[u64], u64); 22] = [
++        let cases: [(MathFn, u8, &[u64], u64); 24] = [
+             (M::Abs(S), 8, &[0x80], 0x80),
+             (M::Abs(S), 32, &[0xffff_fffb], 5),
+             (M::AbsDiff(S), 8, &[0x80, 0x7f], 0xff),
+@@ -280,6 +282,8 @@ mod tests {
+             (M::IMax(U), 16, &[0xffff, 1], 0xffff),
+             (M::IClamp(U), 32, &[12, 1, 5], 5),
+             (M::MulHi(U), 32, &[12, 0x8000_0000], 6),
++            (M::Mul24(S), 32, &[0xffff_fffd, 5], 0xffff_fff1),
++            (M::Mad24(U), 32, &[0xff_ffff, 0xff_ffff, 2], 0xfe00_0003),
+             (M::MulHi(S), 32, &[0xffff_ffff, 2], 0xffff_ffff),
+             (M::MulHi(U), 64, &[u64::MAX, u64::MAX], u64::MAX - 1),
+             (M::AddSat(S), 8, &[0x7f, 1], 0x7f),
+diff --git a/crates/metal2vulkan-air/src/intrinsics/llvm.rs b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/llvm.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+@@ -302,6 +302,8 @@ pub enum Dropped {
+     LifetimeEnd,
+     /// `llvm.assume`: an optimizer hint that its `i1` operand is true.
+     Assume,
++    /// `llvm.prefetch`: a hint that a place will be read or written soon.
++    Prefetch,
+     /// `llvm.experimental.noalias.scope.decl`: a noalias scope declaration for alias analysis.
+     NoAliasScopeDecl,
+     /// `llvm.agx3.yield`: `void (i16 n)`, the calling thread pausing for a time that grows with
+@@ -364,6 +366,7 @@ pub(super) const BASES: &[(&str, Base)] = &[
+     ("lifetime.start", Base::Drop(Dropped::LifetimeStart)),
+     ("lifetime.end", Base::Drop(Dropped::LifetimeEnd)),
+     ("assume", Base::Drop(Dropped::Assume)),
++    ("prefetch", Base::Drop(Dropped::Prefetch)),
+     (
+         "experimental.noalias.scope.decl",
+         Base::Drop(Dropped::NoAliasScopeDecl),
+@@ -590,6 +593,15 @@ pub(super) fn parse(
+                             && NumTy::of(types, param(0)?) == Some(NumTy::scalar(Elem::I1)),
+                     )?;
+                 }
++                // `(ptr, i32 rw, i32 locality, i32 cache type)`, overloaded on the pointer.
++                Dropped::Prefetch => {
++                    count(1)?;
++                    check(params.len() == 4)?;
++                    for i in 1..4 {
++                        check(NumTy::of(types, param(i)?) == Some(NumTy::scalar(Elem::I32)))?;
++                    }
++                    spells_ptr(0, space(param(0)?)?)?;
++                }
+                 Dropped::NoAliasScopeDecl => {
+                     count(0)?;
+                     check(
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -159,6 +159,10 @@ pub enum MathFn {
+     MulHi(Sign),
+     /// `air.mad_hi.<s|u>`: `mul_hi(a, b) + c`.
+     MadHi(Sign),
++    /// `air.mul24.<s|u>`: `a * b` of operands that fit 24 bits. Here: the low bits of the product.
++    Mul24(Sign),
++    /// `air.mad24.<s|u>`: `mul24(a, b) + c`.
++    Mad24(Sign),
+     /// `air.mad_sat.<s|u>`: `a * b + c`, saturated.
+     MadSat(Sign),
+     /// `air.add_sat.<s|u>`: `x + y`, saturated.
+@@ -295,6 +299,8 @@ pub(super) const TABLE: &[(&str, Domain, Shape)] = {
+         ("fmod", F(M::Fmod), Same(2)),
+         ("atan2", F(M::Atan2), Same(2)),
+         ("fma", F(M::Fma), Same(3)),
++        // OpenCL's `mad`: `a * b + c`, rounded as the implementation chooses. Here: once.
++        ("mad", F(M::Fma), Same(3)),
+         ("mix", F(M::Mix), Same(3)),
+         ("clamp", F(M::Clamp), Same(3)),
+         ("fmin3", F(M::FMin3), Same(3)),
+@@ -317,6 +323,8 @@ pub(super) const TABLE: &[(&str, Domain, Shape)] = {
+         ("max3", S(M::IMax3), Same(3)),
+         ("mul_hi", S(M::MulHi), Same(2)),
+         ("mad_hi", S(M::MadHi), Same(3)),
++        ("mul24", S(M::Mul24), Same(2)),
++        ("mad24", S(M::Mad24), Same(3)),
+         ("mad_sat", S(M::MadSat), Same(3)),
+         ("add_sat", S(M::AddSat), Same(2)),
+         ("sub_sat", S(M::SubSat), Same(2)),
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -903,6 +903,7 @@ fn llvm_bases_decode_against_their_declarations() {
+ 
+ #[test]
+ fn markers_are_dropped() {
++    let i32s = Operand::Num(NumTy::scalar(Elem::I32));
+     let (p0, i64s, void) = (
+         Operand::Ptr(AddrSpace::Thread),
+         Operand::Num(NumTy::scalar(Elem::I64)),
+@@ -911,6 +912,7 @@ fn markers_are_dropped() {
+     for (name, params) in [
+         ("llvm.lifetime.start.p0", &[p0][..]),
+         ("llvm.lifetime.end.p0i8", &[i64s, p0][..]),
++        ("llvm.prefetch.p0i8", &[p0, i32s, i32s, i32s][..]),
+     ] {
+         assert!(
+             matches!(llvm(name, void, params), DeclClass::Drop(_)),
+@@ -974,7 +976,7 @@ fn markers_are_dropped() {
+         );
+     }
+     let bases: Vec<&str> = BASES.iter().map(|(n, _)| *n).collect();
+-    assert_eq!(bases.len(), 32);
++    assert_eq!(bases.len(), 33);
+ }
+ 
+ #[test]
+diff --git a/crates/metal2vulkan/src/lower/arith/math.rs b/crates/metal2vulkan/src/lower/arith/math.rs
+--- a/crates/metal2vulkan/src/lower/arith/math.rs
++++ b/crates/metal2vulkan/src/lower/arith/math.rs
+@@ -56,6 +56,10 @@ pub enum IntFn {
+     Max3(Sign),
+     MulHi(Sign),
+     MadHi(Sign),
++    /// The low bits of `a * b`, the same for either sign.
++    Mul24,
++    /// The low bits of `a * b + c`.
++    Mad24,
+     /// `a * b + c` saturated from the exact (double-width) result.
+     MadSat(Sign),
+     AddSat(Sign),
+@@ -87,6 +91,7 @@ impl IntFn {
+             | IntFn::Min(_)
+             | IntFn::Max(_)
+             | IntFn::MulHi(_)
++            | IntFn::Mul24
+             | IntFn::AddSat(_)
+             | IntFn::SubSat(_)
+             | IntFn::HAdd(_)
+@@ -96,6 +101,7 @@ impl IntFn {
+             | IntFn::Min3(_)
+             | IntFn::Max3(_)
+             | IntFn::MadHi(_)
++            | IntFn::Mad24
+             | IntFn::MadSat(_)
+             | IntFn::ExtractBits(_)
+             | IntFn::Fshl
+@@ -361,6 +367,13 @@ pub fn int_fn(fb: &mut FunctionBuilder<'_>, op: IntFn, f: Form, args: &[Value])
+             }
+             mask(fb, f, r)
+         }
++        IntFn::Mul24 | IntFn::Mad24 => {
++            let mut r = bin(fb, BinOp::IMul, a, arg(args, 1)?)?;
++            if op == IntFn::Mad24 {
++                r = bin(fb, BinOp::IAdd, r, arg(args, 2)?)?;
++            }
++            mask(fb, f, r)
++        }
+         IntFn::AddSat(Sign::Unsigned) => {
+             let b = arg(args, 1)?;
+             let s = bin(fb, BinOp::IAdd, a, b)?;
+diff --git a/crates/metal2vulkan/src/lower/arith/mod.rs b/crates/metal2vulkan/src/lower/arith/mod.rs
+--- a/crates/metal2vulkan/src/lower/arith/mod.rs
++++ b/crates/metal2vulkan/src/lower/arith/mod.rs
+@@ -1723,6 +1723,8 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
+         M::IMax3(s) => Fun::Int(IntFn::Max3(sign(s))),
+         M::MulHi(s) => Fun::Int(IntFn::MulHi(sign(s))),
+         M::MadHi(s) => Fun::Int(IntFn::MadHi(sign(s))),
++        M::Mul24(_) => Fun::Int(IntFn::Mul24),
++        M::Mad24(_) => Fun::Int(IntFn::Mad24),
+         M::MadSat(s) => Fun::Int(IntFn::MadSat(sign(s))),
+         M::Pow => Fun::Float(F::Pow),
+         M::AddSat(s) => Fun::Int(IntFn::AddSat(sign(s))),
+diff --git a/crates/metal2vulkan/src/lower/arith/tests.rs b/crates/metal2vulkan/src/lower/arith/tests.rs
+--- a/crates/metal2vulkan/src/lower/arith/tests.rs
++++ b/crates/metal2vulkan/src/lower/arith/tests.rs
+@@ -1333,6 +1333,8 @@ fn int_ref(op: IntFn, bits: u8, a: &[u64]) -> Option<u64> {
+         IntFn::Clamp(sg) => wrap(val(sg, 0).max(val(sg, 1)).min(val(sg, 2))),
+         IntFn::MulHi(sg) => wrap(hi(sg)),
+         IntFn::MadHi(sg) => wrap(hi(sg) + u(2)),
++        IntFn::Mul24 => a[0].wrapping_mul(a[1]) & m,
++        IntFn::Mad24 => a[0].wrapping_mul(a[1]).wrapping_add(a[2]) & m,
+         IntFn::MadSat(Sign::Signed) => wrap((s(0) * s(1) + s(2)).clamp(smin(bits), smax(bits))),
+         IntFn::MadSat(Sign::Unsigned) => {
+             let r = u128::from(a[0]) * u128::from(a[1]) + u128::from(a[2]);
+@@ -1470,6 +1472,8 @@ fn integer_functions(part: usize, of: usize) {
+     let mut fns: Vec<IntFn> = vec![
+         IntFn::Abs,
+         IntFn::InsertBits,
++        IntFn::Mul24,
++        IntFn::Mad24,
+         IntFn::Popcount,
+         IntFn::ReverseBits,
+         IntFn::Bswap,
+diff --git a/crates/metal2vulkan/src/lower/arith/tests/wide.rs b/crates/metal2vulkan/src/lower/arith/tests/wide.rs
+--- a/crates/metal2vulkan/src/lower/arith/tests/wide.rs
++++ b/crates/metal2vulkan/src/lower/arith/tests/wide.rs
+@@ -724,7 +724,7 @@ fn wide_integer_functions_match_metal() {
+                 IntFn::MadSat(s),
+             ]);
+         }
+-        ops.extend([IntFn::Rotate, IntFn::Fshl, IntFn::Fshr]);
++        ops.extend([IntFn::Mul24, IntFn::Mad24, IntFn::Rotate, IntFn::Fshl, IntFn::Fshr]);
+         for op in ops {
+             assert!(w::int_fn_lowered(op, f), "{op:?} i{bits}");
+             let cases = match op.arity() {
+diff --git a/crates/metal2vulkan/src/lower/arith/wide.rs b/crates/metal2vulkan/src/lower/arith/wide.rs
+--- a/crates/metal2vulkan/src/lower/arith/wide.rs
++++ b/crates/metal2vulkan/src/lower/arith/wide.rs
+@@ -1341,6 +1341,15 @@ pub fn int_fn(
+             }
+             h
+         }
++        IntFn::Mul24 | IntFn::Mad24 => {
++            let y = split(fb, arg(1)?)?;
++            let mut r = mul(fb, a, y)?;
++            if op == IntFn::Mad24 {
++                let c = split(fb, arg(2)?)?;
++                r = add(fb, r, c)?;
++            }
++            r
++        }
+         IntFn::MadSat(s) => {
+             let (x, y) = (ext(fb, s, a)?, ext_arg(fb, s, 1)?);
+             let c = ext_arg(fb, s, 2)?;
