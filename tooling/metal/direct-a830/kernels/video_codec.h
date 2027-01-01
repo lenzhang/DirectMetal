@@ -31,3 +31,9 @@ struct piano_video_codec {
     unsigned slice;            // of a 3D source (volume_decode_fs, volume_encode_fs)
     float site_x, site_y;      // where a chroma sample sits between the two pixels it covers on a subsampled axis: 0 to 1
 };
+
+// The uniforms of video_planar_vs: what a picture of two planes needs to be read, and nothing decided per pixel.
+struct piano_video_planar {
+    float rows[12]; // piano_video_codec::decode for the samples as the planes' UNORM formats read them
+    float scale_x, scale_y, offset_x, offset_y; // from a pixel's centre to the same place in the chroma plane, in its samples
+};

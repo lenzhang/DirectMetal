@@ -168,7 +168,7 @@ static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSSt
     }
     auto* desc = [MTLRenderPipelineDescriptor new];
     desc.label = @"video-codec";
-    desc.vertexFunction = [library newFunctionWithName:@"video_codec_vs"];
+    desc.vertexFunction = [library newFunctionWithName:[fragment hasPrefix:@"video_planar_"] ? @"video_planar_vs" : @"video_codec_vs"];
     desc.fragmentFunction = [library newFunctionWithName:fragment];
     desc.rasterSampleCount = samples;
     if (depth)
@@ -183,7 +183,7 @@ static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSSt
 }
 
 static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment, NAMDirectTexture* target, NSUInteger level,
-                            NSUInteger slice, NAMDirectTexture* first, NAMDirectTexture* second, const piano_video_codec& uniforms)
+                            NSUInteger slice, NAMDirectTexture* first, NAMDirectTexture* second, NSData* uniforms)
 {
     auto pipeline = directCodecPipeline(commands.device, fragment, target.pixelFormat);
     auto* pass = [MTLRenderPassDescriptor new];
@@ -201,7 +201,8 @@ static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment
     [encoder setRenderPipelineState:pipeline];
     [encoder setFragmentTexture:first atIndex:0];
     [encoder setFragmentTexture:second ?: first atIndex:1];
-    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    [encoder setVertexBytes:uniforms.bytes length:uniforms.length atIndex:0]; // video_planar_vs
+    [encoder setFragmentBytes:uniforms.bytes length:uniforms.length atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [encoder endEncoding];
 }
@@ -272,11 +273,17 @@ static void directDecode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     uniforms.slice = u32(slice);
     NSString* fragment = codec.kind == PIANO_VIDEO_PVRTC ? @"pvrtc_decode_fs" :
         texture.textureType == MTLTextureType3D ? @"volume_decode_fs" : @"video_decode_fs";
+    auto* data = [NSData dataWithBytes:&uniforms length:sizeof uniforms];
+    if (!hold && tex::video_planar(codec)) { // the picture of a video layer, at up to the display's rate
+        const auto planar = tex::video_planar_uniforms(uniforms);
+        fragment = codec.flags & PIANO_VIDEO_SRGB ? @"video_planar_srgb_fs" : @"video_planar_fs";
+        data = [NSData dataWithBytes:&planar length:sizeof planar];
+    }
     auto* companion = directCompanion(texture, codec);
     auto* first = directRawPlane(texture, codec, 0, level, slice);
     auto* second = codec.planes > 1 ? directRawPlane(texture, codec, 1, level, slice) : nil;
     [commands recordConversions:^{
-        directCodecPass(commands, fragment, companion->image, level, slice, first, second, uniforms);
+        directCodecPass(commands, fragment, companion->image, level, slice, first, second, data);
     }];
 }
 
@@ -294,8 +301,9 @@ static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     for (unsigned plane = 0; plane < codec.planes; ++plane) {
         uniforms.plane = plane;
         auto* target = directRawPlane(texture, codec, plane, level, slice);
+        auto* data = [NSData dataWithBytes:&uniforms length:sizeof uniforms];
         [commands recordConversions:^{
-            directCodecPass(commands, volume ? @"volume_encode_fs" : @"video_encode_fs", target, 0, volume ? slice : 0, source, nil, uniforms);
+            directCodecPass(commands, volume ? @"volume_encode_fs" : @"video_encode_fs", target, 0, volume ? slice : 0, source, nil, data);
         }];
     }
 }
