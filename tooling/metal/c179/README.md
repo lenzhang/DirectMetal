@@ -517,6 +517,34 @@ GPU may still read it. Beyond two empty slabs, an empty one is forgotten.
 - **Not verified on the tablet:** pixels (the host mock runs no shaders) and the CPU
   share the calls took there.
 
+## Visibility streams sized before the GPU runs (W-568)
+
+With binning, the GPU first writes which primitives each tile sees into two
+streams per pipe. A stream that is too small overflows, and then every tile draws
+the whole scene. The driver learned the size only from an overflow, for passes
+encoded later, and forgot it with the process. Maps' globe at the smallest zoom
+(684,157 triangles, 154 tiles) overflowed on the first frames after each start:
+one pass of 766 ms where the next frame's took 14 ms (tablet, 2027-01-01), and up
+to three jobs of 1.1 s in a row, because frames already queued paid too.
+
+- **Size.** `tiler::VscDemand` adds up the most the draws of a pass can write, and
+  the pass gets streams that hold it. Mesa's `fd6_vsc.cc` sizes its streams from
+  the draws too, but assumes that every other primitive starts a packet; here
+  every primitive may. An indirect draw counts with what its arguments hold when
+  the pass is encoded.
+- **Limit.** Both streams of the 32 pipes stay within 64 MiB, the largest buffer
+  the engine uses again: about 1.4 million triangles at 6 tiles per pipe. A pass
+  beyond it is drawn once, in system memory (`mode_reason` `vertices`). So is a
+  pass without binning whose tiles would run more than 4 million vertices again.
+- **What can still overflow.** A draw whose counts the GPU writes after the pass is
+  encoded, and a pass over the limit that was asked for in tile memory. For those
+  the old growth stays.
+- **Cost.** About 40 MB of GPU memory for a globe pass in flight, from the pool.
+- **Host checks.** `vsc_demand` in `DirectGmemTests.cpp`, `vsc_large_scenes` in
+  `DirectRenderTests.cpp` (scenario `vsc-overflow`).
+- **Not verified on the tablet.** The packet sizes are Mesa's for the a6xx; on the
+  A830 the check is `gmem_vsc_fallbacks=0` in the driver's `encode` log line.
+
 ## Front-end record and replay
 
 `direct/compositor-cost.sh INSTALLED.bundle NEW.bundle TREE` is a gate of every userland step: what a full-size frame of a

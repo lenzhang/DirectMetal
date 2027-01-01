@@ -4235,6 +4235,85 @@ void vsc_growth(std::span<const uint8_t> library)
             "healthy resubmission uses every bin");
 }
 
+// Maps' globe (W-568): 684,157 triangles in 154 tiles. Streams that start too small overflow, and every tile of that
+// pass then draws the scene again: 313 million vertices, 766 ms. They have to hold the pass before it runs.
+void vsc_large_scenes(std::span<const uint8_t> library)
+{
+    Fixture f;
+    constexpr uint32_t width = 2048, height = 1536, pitch = width * 4, triangles = 684'157;
+    const auto target = f.engine.allocate(uint64_t(pitch) * height);
+    auto descriptor = pipeline(library, "quad_vs", "flat_fs", rop::PixelFormat::BGRA8Unorm);
+    descriptor.formats.samples = 4;
+    descriptor.formats.depth_format = uint32_t(rop::PixelFormat::Depth32Float);
+    const auto program = f.engine.create_render_pipeline(descriptor);
+    const auto encode = [&](Mode mode, auto&& draws) {
+        RenderPass pass{.width = width, .height = height, .samples = 4, .mode = mode};
+        pass.colors[0] = Attachment{.format = rop::PixelFormat::BGRA8Unorm, .load = tiler::LoadAction::Clear,
+            .store = tiler::StoreAction::MultisampleResolve, .resolve = {.storage = {target}, .row_pitch = pitch}};
+        pass.depth = Attachment{.format = rop::PixelFormat::Depth32Float, .load = tiler::LoadAction::Clear};
+        RenderEncoder encoder(pass);
+        f.bind(encoder, program);
+        draws(encoder);
+        return f.engine.encode(encoder);
+    };
+    const auto mesh = [](uint32_t count, uint32_t draws = 1) {
+        return [=](RenderEncoder& encoder) {
+            for (uint32_t i = 0; i < draws; ++i)
+                encoder.draw({.vertex_count = count * 3, .instance_count = 1});
+        };
+    };
+    const auto prim_pitch = [](const RenderCommands& commands) {
+        const auto& frame = commands.streams().front();
+        require(commands.streams().size() == 1 && frame.mode == Mode::Gmem && frame.tiles.hw_binning, "one binned pass");
+        Registers regs;
+        for (const auto& packet : packets(frame.primary))
+            record(regs, packet);
+        return regs.at(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(0).reg);
+    };
+    const auto holds = [&](const RenderCommands& commands, uint64_t primitives) {
+        const auto& tiles = commands.streams().front().tiles;
+        return uint64_t(prim_pitch(commands) - tiler::vsc_pad) * 8 >= primitives * (tiles.pipe_w * tiles.pipe_h + 3);
+    };
+    const auto before = encode_stats();
+    const auto globe = encode(Mode::Automatic, mesh(triangles / 120, 120));
+    require(holds(globe, triangles / 120 * 120), "the first pass of a large scene has streams that hold it");
+    require(globe.streams().front().tiles.tiles_x * globe.streams().front().tiles.tiles_y > 100, "as many tiles as the globe");
+    f.submit(globe);
+    require(encode_stats().gmem_vsc_fallbacks == before.gmem_vsc_fallbacks, "nothing overflowed");
+    require(prim_pitch(encode(Mode::Automatic, mesh(2))) == tiler::initial_prim_pitch,
+            "a small pass after it has the small streams");
+
+    // More than the streams can hold: the scene is drawn once, in memory. A caller that asked for tiles gets them.
+    const auto huge = [&](Mode mode) { return encode(mode, mesh(3'000'000)); };
+    require(huge(Mode::Automatic).streams().front().mode == Mode::Sysmem, "a scene beyond the streams is drawn once");
+    require(prim_pitch(huge(Mode::Gmem)) == tiler::max_prim_pitch, "tiles on request have the largest streams");
+
+    // The counts of an indirect draw are in memory. Nobody vouches for them, so a wild one is a large scene.
+    const auto args = f.engine.allocate(64);
+    const auto indirect = [&](std::array<uint32_t, 4> counts) {
+        std::memcpy(args.contents().data() + 16, counts.data(), sizeof(counts));
+        return encode(Mode::Automatic, [&](RenderEncoder& encoder) {
+            encoder.draw({.indirect = true, .args_offset = 16}, {}, {args});
+        });
+    };
+    require(holds(indirect({triangles * 3, 1, 0, 0}), triangles), "an indirect draw's counts size the streams");
+    require(prim_pitch(indirect({3, 1, 0, 0})) == tiler::initial_prim_pitch, "a small indirect draw");
+    require(indirect({UINT32_MAX, UINT32_MAX, 0, 0}).streams().front().mode == Mode::Sysmem, "a wild indirect draw");
+
+    // Without binning every tile runs every vertex.
+    const auto unbinned = [&](uint32_t count) {
+        const auto commands = encode(Mode::Automatic, [&](RenderEncoder& encoder) {
+            encoder.memory_barrier(PIANO_RENDER_BARRIER_BUFFERS);
+            mesh(count)(encoder);
+        });
+        const auto& frame = commands.streams().front();
+        require(!frame.tiles.hw_binning, "a pass behind a buffer barrier is not binned");
+        return frame.mode;
+    };
+    require(unbinned(100) == Mode::Gmem, "a small scene keeps its tiles");
+    require(unbinned(triangles) == Mode::Sysmem, "a large one is drawn once");
+}
+
 void gmem_empty_tile_transfers(std::span<const uint8_t> library)
 {
     Fixture f;
@@ -18889,6 +18968,7 @@ int main(int argc, char* argv[])
             else if (scenario == "vsc-overflow") {
                 mesh(library, true);
                 vsc_growth(library);
+                vsc_large_scenes(library);
             }
             else if (scenario == "msaa") msaa(library);
             else if (scenario == "msaa8") msaa8(library);

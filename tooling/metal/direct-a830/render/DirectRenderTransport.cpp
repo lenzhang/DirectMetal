@@ -203,6 +203,8 @@ constexpr size_t max_transient_pool_bos = Device::max_inflight_jobs * NativeAdre
 // budget is independent of the amount of idle mapped storage we cache.
 constexpr uint64_t max_transient_pool_bytes = 128u << 20;
 constexpr uint64_t max_transient_pool_bo_bytes = 64u << 20;
+static_assert((uint64_t(tiler::max_draw_pitch) + tiler::max_prim_pitch + 2 * sizeof(uint32_t)) * tiler::num_vsc_pipes <=
+                  max_transient_pool_bo_bytes, "the largest visibility streams are used again");
 std::atomic<uint64_t> g_submit_retire_calls{0}, g_submit_retire_ns{0}, g_submit_retire_max_ns{0};
 class ApertureExhausted : public std::runtime_error {
 public:

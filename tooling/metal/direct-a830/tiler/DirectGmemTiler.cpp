@@ -241,6 +241,44 @@ std::optional<VscLayout> vsc_layout(uint32_t draw_pitch, uint32_t prim_pitch)
                      uint32_t(draw_size_offset), uint32_t(visibility_offset)};
 }
 
+void VscDemand::draw(uint64_t primitives, uint64_t instances)
+{
+    // Counts of one draw are 32 bits each and bins are at most 32, so only the sums can run over.
+    const auto add = [](uint64_t& sum, uint64_t bits, uint64_t times) {
+        uint64_t all = 0;
+        if (__builtin_mul_overflow(bits, times, &all) || __builtin_add_overflow(sum, all, &sum))
+            sum = UINT64_MAX;
+    };
+    if (!primitives || !instances)
+        return;
+    // A primitive's packet: the bins it covers (at most one bit more than there are), a count of one, a checksum bit.
+    // Each instance has its own stretch of whole dwords.
+    const uint64_t dwords = (primitives * (bins_ + 3) + 31) / 32;
+    add(prim_bits_, dwords * 32, instances);
+    // An instance's packet: the bins, a last-instance bit, the dwords of its stretch and a checksum bit. A number of n
+    // bits takes 2n - 1.
+    add(draw_bits_, bins_ + 3 + 2 * uint64_t(std::bit_width(dwords)) - 1, instances);
+}
+
+bool VscDemand::fits() const
+{
+    return draw_bytes() <= max_draw_pitch - vsc_pad && prim_bytes() <= max_prim_pitch - vsc_pad;
+}
+
+VscLayout vsc_layout(const VscDemand& demand, const VscLayout& least)
+{
+    const auto pitch = [](uint64_t bytes, uint32_t from, uint32_t most) {
+        if (bytes <= from - vsc_pad)
+            return from;
+        bytes = std::min<uint64_t>(bytes, most - vsc_pad);
+        // Quarter steps: a scene that grows a little each frame finds the buffer of the frame before.
+        const uint64_t step = std::max<uint64_t>(std::bit_floor(bytes) / 4, vsc_pad);
+        return uint32_t(std::min<uint64_t>((bytes + step - 1) / step * step, most - vsc_pad)) + vsc_pad;
+    };
+    return *vsc_layout(pitch(demand.draw_bytes(), least.draw_pitch, std::max(max_draw_pitch, least.draw_pitch)),
+                       pitch(demand.prim_bytes(), least.prim_pitch, std::max(max_prim_pitch, least.prim_pitch)));
+}
+
 std::optional<VscLayout> grow_vsc(const VscLayout& previous, uint32_t draw_overflow,
                                   uint32_t prim_overflow)
 {

@@ -123,6 +123,45 @@ void check_plan(const Pass& pass, const Plan& p)
     check(std::ranges::all_of(seen, [](unsigned n) { return n == 1; }), "VSC covers each tile once");
 }
 
+// The streams of a pass hold the largest packets its draws can need, however the primitives lie.
+void vsc_demand()
+{
+    const auto initial = *vsc_layout();
+    for (const uint32_t bins : {1u, 6u, 32u}) {
+        for (const uint64_t triangles : {1ull, 1000ull, 20'000ull, 684'157ull, 300'000ull}) {
+            for (const uint64_t instances : {1ull, 7ull, 5000ull}) {
+                VscDemand demand(bins);
+                demand.draw(triangles, instances);
+                const auto got = vsc_layout(demand, initial);
+                // Every triangle in a packet of its own, every instance's stretch in whole dwords.
+                const uint64_t prim = ((triangles * (bins + 3) + 31) / 32 * 32 * instances) / 8;
+                const bool fits = prim < max_prim_pitch - vsc_pad - 64;
+                check(demand.fits() == fits, "a demand fits below the limit alone");
+                check(!fits || got.prim_pitch - vsc_pad > prim, "the primitive stream holds every packet");
+                check(got.prim_pitch >= initial.prim_pitch && got.prim_pitch <= max_prim_pitch &&
+                      got.draw_pitch >= initial.draw_pitch && got.draw_pitch <= max_draw_pitch, "pitches stay in range");
+                check(got.bytes <= 64u << 20, "both streams fit one reusable buffer");
+                check(prim > 0x1000 || instances > 200 || got.prim_pitch == initial.prim_pitch, "a small pass keeps the first size");
+                check(!fits || uint64_t(got.prim_pitch) * 4 <= std::max<uint64_t>(prim * 5 + 1024, initial.prim_pitch * 4ull),
+                      "no more than a quarter too much");
+            }
+        }
+    }
+    VscDemand instanced(6);
+    instanced.draw(1, 20'000); // 9 + 1 bits an instance
+    check(instanced.draw_bytes() >= 20'000 * 10 / 8 && vsc_layout(instanced, initial).draw_pitch > 20'000 * 10 / 8,
+          "the draw stream holds every instance's packet");
+    VscDemand none(6), endless(32);
+    none.draw(0, 5);
+    none.draw(5, 0);
+    check(vsc_layout(none, initial).bytes == initial.bytes, "draws of nothing need nothing");
+    for (int i = 0; i < 3; ++i)
+        endless.draw(UINT32_MAX, UINT32_MAX);
+    check(!endless.fits() && vsc_layout(endless, initial).prim_pitch == max_prim_pitch, "a sum that runs over stops at the limit");
+    const auto learned = *vsc_layout(8 * 0x1000 + vsc_pad, 16 * 0x4000 + vsc_pad);
+    check(vsc_layout(none, learned).bytes == learned.bytes, "what an overflow taught stays");
+}
+
 void planner()
 {
     constexpr auto g = carve(), s = carve(true);
@@ -137,6 +176,7 @@ void planner()
     const auto growth = grow_vsc(*vsc, 4160, 16448);
     check(growth && growth->draw_pitch == 8256 && growth->prim_pitch == 32832, "VSC overflow doubles usable bytes");
     check(!vsc_layout(64, 16448) && !vsc_layout(4160, UINT32_MAX), "VSC pitch validation");
+    vsc_demand();
 
     const auto sample = fixture();
     const auto expected = plan(sample);

@@ -3592,6 +3592,71 @@ bool counts_coverage(const RenderPass& pass, const tiler::Pass& native)
         });
 }
 
+// How many vertices a draw runs and how many primitives that can be, each times its instances. An indirect draw has them in
+// memory the GPU may still write: what is there now sizes buffers and chooses the mode, no more.
+struct Geometry {
+    uint64_t primitives = 0, instances = 0, vertices = 0;
+};
+Geometry geometry(const Draw& draw)
+{
+    uint32_t count = draw.command.vertex_count, instances = draw.command.instance_count;
+    auto primitive = draw.command.primitive;
+    if (draw.command.indirect) {
+        const auto bytes = draw.indirect_args.buffer.contents();
+        const auto read = [&](uint64_t at, auto& value) {
+            at += draw.indirect_args.offset;
+            if (at > bytes.size() || sizeof(value) > bytes.size() - at)
+                return false;
+            std::memcpy(&value, bytes.data() + at, sizeof(value));
+            return true;
+        };
+        std::array<uint32_t, 2> counts{}; // Metal's arguments, indexed or not, start with the count and the instances.
+        if (draw.recorded) {
+            // One of the two kinds is empty. The topology may be a strip's.
+            std::array<RecordOperands::Counts, 2> kinds{};
+            if (read(record_operands + offsetof(RecordOperands, plain), kinds)) {
+                const auto& kind = kinds[kinds[1].count && kinds[1].instances];
+                counts = {kind.count, kind.instances};
+            }
+            primitive = vfd::PrimitiveType::TriangleStrip;
+        } else {
+            read(draw.command.args_offset, counts);
+        }
+        count = counts[0];
+        instances = counts[1];
+    }
+    const uint64_t primitives = primitive == vfd::PrimitiveType::Triangle ? count / 3 :
+                                primitive == vfd::PrimitiveType::Line ? count / 2 : count;
+    return {primitives, instances, uint64_t(count) * instances};
+}
+
+tiler::VscDemand vsc_demand(const tiler::Plan& plan, std::span<const Draw> draws)
+{
+    tiler::VscDemand demand(plan.pipe_w * plan.pipe_h);
+    for (const auto& draw : draws) {
+        const auto size = geometry(draw);
+        demand.draw(size.primitives, size.instances);
+    }
+    return demand;
+}
+
+// Whether tiles would run a large scene's vertices once each: without binning they do, and with it they do when the
+// streams cannot hold what the draws write. The A830 took 2.4 ns a vertex in such a pass of Maps, so the limit is 10 ms.
+bool replays_geometry(const tiler::Plan& plan, std::span<const Draw> draws)
+{
+    constexpr uint64_t most_vertices = 4u << 20;
+    const uint64_t again = uint64_t(plan.tiles_x) * plan.tiles_y - 1;
+    if (!again)
+        return false;
+    if (plan.hw_binning)
+        return !vsc_demand(plan, draws).fits();
+    uint64_t vertices = 0;
+    for (const auto& draw : draws)
+        if (__builtin_add_overflow(vertices, geometry(draw).vertices, &vertices))
+            return true;
+    return vertices > most_vertices / again;
+}
+
 Mode select_mode(Device& device, Commands& commands, const RenderPass& pass, tiler::Pass& native,
                  std::span<const Draw> draws, std::span<const DrawScan> scans, uint32_t ablate, bool may_count)
 {
@@ -3683,6 +3748,11 @@ Mode select_mode(Device& device, Commands& commands, const RenderPass& pass, til
             throw std::invalid_argument("GMEM would replay vertex shader writes on multiple tiles");
         native.force_sysmem = true;
         commands.mode_reason = "vertex-writes";
+        return Mode::Sysmem;
+    }
+    if (!plan->use_sysmem && requested != Mode::Gmem && replays_geometry(*plan, draws)) {
+        native.force_sysmem = true;
+        commands.mode_reason = "vertices";
         return Mode::Sysmem;
     }
     if (!plan->use_sysmem && layers_only) {
@@ -4220,7 +4290,7 @@ bool build_chunk(Device& device, EncodeScratch& scratch, Commands& commands, con
         resources.lrz = lrz_range;
         if (binning) {
             resources.binning_ib = binning_ib;
-            const auto vsc = device.vsc_layout();
+            const auto vsc = tiler::vsc_layout(vsc_demand(*layout, draws), device.vsc_layout());
             vsc_bo = device.allocate_transient(chunk, vsc.bytes);
             visibility_offset = vsc.visibility_offset;
             chunk.overflow = device.allocate_transient(chunk, tiler::vsc_overflow_bytes);
