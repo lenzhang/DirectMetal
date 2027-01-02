@@ -198,7 +198,7 @@ piano_mesa_backport_tests = executable('piano-mesa-backport-tests', 'mesa_backpo
   dependencies : [idep_vtn, idep_nir, idep_mesautil, idep_libfreedreno_common, idep_libir3decode],
   link_with : [libfreedreno_ir3])
 foreach name : ['continue-ssa', 'uub-imax', 'uub-components', 'large-constants', 'const-offset',
-                'integer-saturate', 'relative-output', 'bool-shuffle', 'texel-centre']
+                'integer-saturate', 'relative-output', 'kill-inputs', 'bool-shuffle', 'texel-centre']
   test('mesa-' + name, piano_mesa_backport_tests, args : [name], suite : 'piano-direct-a830')
 endforeach
 

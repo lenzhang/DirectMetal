@@ -212,3 +212,10 @@ fragment float4 crowded_fs(Crowded in [[stage_in]], float3 weights [[barycentric
 
 // A point's own coordinates.
 fragment float4 point_fs(float2 at [[point_coord]]) { return float4(at, 0, 1); }
+
+// Where the stage blends, it reads the attachment after the kill.
+fragment float4 kill_fs(Quad in [[stage_in]], constant float4 &color [[buffer(4)]]) {
+    if (in.uv.x * in.alpha < color.a)
+        discard_fragment();
+    return color * in.uv.y;
+}

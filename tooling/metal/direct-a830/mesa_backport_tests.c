@@ -756,6 +756,60 @@ relative_output(void)
    return ok;
 }
 
+/* 2f8dc9eaba0, c0eb605afdf: a kill waits for the varyings read in its own block that do not come from it, and for no
+ * others. Waiting for the others left neither of them to schedule, and the shader did not compile. */
+static bool
+kill_inputs(void)
+{
+   for (unsigned shape = 0; shape < 3; ++shape) {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     ir3_get_compiler_options(compiler), "kill-inputs-%u", shape);
+      b.shader->info.num_ssbos = 1;
+      b.shader->num_outputs = 1;
+      const struct nir_io_semantics varying = {.location = VARYING_SLOT_VAR0, .num_slots = 1};
+      nir_def *uv = nir_load_interpolated_input(&b, 2, 32, nir_load_barycentric_pixel(&b, 32,
+                                                .interp_mode = INTERP_MODE_SMOOTH), nir_imm_int(&b, 0),
+                                                .dest_type = nir_type_float32, .io_semantics = varying);
+      nir_def *value = nir_channel(&b, uv, 1);
+      nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.25));
+      if (shape == 0) {
+         /* The layer is a varying read where it is used: in another block, as the attachment fetch of a blend is. */
+         nir_if *branch = nir_push_if(&b, nir_flt_imm(&b, value, 0.5));
+         nir_def *layer = nir_u2f32(&b, nir_load_layer_id(&b));
+         nir_store_ssbo(&b, layer, nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 4);
+         nir_pop_if(&b, branch);
+         value = nir_if_phi(&b, layer, value);
+      } else {
+         /* A weight computed from an atomic, which stays behind the kill. */
+         nir_def *count = nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+                                          .atomic_op = nir_atomic_op_iadd);
+         nir_def *offset = nir_fmul_imm(&b, nir_u2f32(&b, nir_iand_imm(&b, count, 7)), 0.0625);
+         nir_def *at = nir_load_barycentric_at_offset(&b, 32, nir_vec2(&b, offset, offset),
+                                                      .interp_mode = INTERP_MODE_SMOOTH);
+         value = nir_fadd(&b, value, nir_channel(&b, nir_load_interpolated_input(&b, 2, 32, at, nir_imm_int(&b, 0),
+                                                 .dest_type = nir_type_float32, .io_semantics = varying), 0));
+         if (shape == 2)
+            value = nir_fadd(&b, value, nir_u2f32(&b, nir_load_layer_id(&b)));
+      }
+      nir_store_output(&b, value, nir_imm_int(&b, 0), .base = 0, .write_mask = 1, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      struct ir3_shader_variant *v;
+      char *text = assemble(b.shader, &v);
+      /* The read behind the kill is there, and so is the kill. */
+      unsigned reads = 0;
+      for (const char *at = text; (at = strpbrk(at, "bf")); ++at)
+         reads += !strncmp(at, "bary.f", 6) || !strncmp(at, "flat.b", 6);
+      const bool ok = reads >= 2 && strstr(text, "kill");
+      free(text);
+      if (!ok) {
+         fprintf(stderr, "kill-inputs: shape %u reads %u varyings\n", shape, reads);
+         return false;
+      }
+   }
+   puts("kill-inputs: a varying read behind a kill compiles");
+   return true;
+}
+
 /* 9b0a38cabb8: an inactive source lane leaves the destination unchanged. */
 static bool
 bool_shuffle(void)
@@ -1020,6 +1074,7 @@ main(int argc, char **argv)
       {"const-offset", const_offset},
       {"integer-saturate", integer_saturate},
       {"relative-output", relative_output},
+      {"kill-inputs", kill_inputs},
       {"bool-shuffle", bool_shuffle},
       {"texel-centre", texel_centre},
       {"early-merge", NULL, early_merge_reference},

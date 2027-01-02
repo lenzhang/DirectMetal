@@ -101,6 +101,7 @@ no gtest.
 | 0037–0038 | `c53e5fee410c` `9232a22c366f` | SPIR-V structured control flow: a branch past an early merge, and a `continue` out of nested switches, skip the code between. |
 | 0039 | `791d6d0fafe9` | Device info only: the first A8xx generation needs twice the private memory in the per-wave layout. `private_memory_layout()` in `pm4.cpp` reads it. |
 | 0040 | not upstream (`UPSTREAM.op-metal-1228`) | Liveness and the spiller's next uses are kept in Mesa's sparse bitsets, for live values only. Memory no longer grows with blocks times definitions. The code that comes out is the same. |
+| 0041–0042 | `2f8dc9eaba06` `c0eb605afdfc` | The scheduler holds a kill only for the varyings read in its own block that do not come from it. It held it for every one of the shader, so a shader that reads a varying behind a discard did not compile ("Gen8 fragment compilation failed"). A blend in the stage reads one there: the layer of the attachment. |
 
 Before applying the series, the build restores every file named by any
 patch, and any file an earlier series named, from the pinned revision. It
@@ -132,10 +133,12 @@ loop or at a loop latch must keep `(ss)(sy)` up to the first non-NOP. A
 16-bit `add`. A fifth case checks that compares of an 8-bit value read a
 widened register.
 
-`piano-mesa-backport-tests` covers 0023–0038. It evaluates each shader bit by
+`piano-mesa-backport-tests` covers 0023–0038 and 0041–0042. It evaluates each shader bit by
 bit, as imported and after `ir3_finalize_nir`, against a reference in C, and
 checks the SSA dominance that a release build of Mesa does not validate. Each
 case fails when its patch is removed.
+`kill-inputs` holds the two shapes of 0041 and 0042 apart, and `graphics-pipeline`
+compiles the first as a Metal function with a blend in its stage.
 
 ## Workgroup order
 

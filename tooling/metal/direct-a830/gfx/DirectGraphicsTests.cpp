@@ -775,6 +775,27 @@ void reorder_fixture(std::span<const uint8_t> library)
 
 // [[point_coord]] is no vertex output: the VPC replaces the varying with the point's own S and T. OpenGL's
 // lower-left origin is T counted from the other edge, a6xx_varying_ps_repl_mode PS_REPL_ONE_MINUS_T.
+// A function that discards and whose stage also blends, as CoreAnimation's glass over a surface of MTL 550 does. The
+// blend reads the attachment, at the layer the stage is given as a varying, behind the kill.
+void kill_and_blend(std::span<const uint8_t> library)
+{
+    const auto attachments = [&](bool blends, uint32_t samples) {
+        Options options{.color_formats = {115}, .samples = samples};
+        options.extended[0] = blends ? gfx_extended_output{GFX_RANGE_ENCODED, 1, 0, 0, 1, 5, 1, 5} : gfx_extended_output{};
+        options.export_flags = blends ? samples : 0;
+        const auto pipeline = DirectGraphicsPipeline::compile({library, "quad_vs"}, {library, "kill_fs"}, options);
+        const auto fs = pipeline.program(Program::Fragment);
+        check(fs.discard && !fs.binary.empty(), "a blending stage keeps its kill");
+        check_program(fs, !std::getenv("PIANO_TEST_NO_DISASSEMBLY"));
+        return pipeline.input_attachment_mask();
+    };
+    for (const uint32_t samples : {1u, 4u}) {
+        check(attachments(false, samples) == 0, "without a blend nothing reads the attachment");
+        check(attachments(true, samples) == 1, "a blend in the stage reads the attachment");
+    }
+    std::cout << "kill before a blend in the fragment stage: compiled\n";
+}
+
 void point_origin(std::span<const uint8_t> library)
 {
     for (const bool lower_left : {false, true}) {
@@ -1061,6 +1082,7 @@ int main(int argc, char** argv)
         fixture(library, Scenario::VertexWrite, "vertex device-buffer store", "writes_vs", "coverage_fs");
 
         reorder_fixture(library);
+        kill_and_blend(library);
         patches(library);
         retained_memory(library);
 
