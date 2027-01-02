@@ -334,7 +334,11 @@ word and no capture has shown it.
 
 Who hears another answer with Apple1 (macOS 27, all places of the shared cache that
 ask): PencilKit, StickerKit and VisionKitCore get framebuffer fetch; VectorKit the
-imageblock passes; ImageIO the `_loop` variants of its HDR kernels; Core Animation
+imageblock passes; RenderBox (SwiftUI's drawing, and with it IconServices' app
+icons) attachments without memory for its coverage, second colour, depth and
+stencil, and the grey and alpha masks it is given as RG8 textures of buffers with
+the swizzle (red, red, red, green), which it does not make when told NO (dm-269,
+W-609); ImageIO the `_loop` variants of its HDR kernels; Core Animation
 only limits of image formats (its blur asks Apple4); MetalFX's temporal scaler
 becomes the neural one of Apple GPUs (`_MFXTemporalScalingEffectV4` in place of
 `NRS`). That one commits its network's command buffers in a block of
