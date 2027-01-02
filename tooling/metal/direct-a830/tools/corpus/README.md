@@ -39,6 +39,13 @@ run. Older six-column tables alone lack directory ordinals and option identity.
   list of resolved default values. For basename collisions use the manifest's
   unique table ID as NAME.
 
+* `PIANO_BATCH_COLOR` in the environment of `piano-direct-batch-compile` gives every
+  fragment function colour attachments of an extended-range format (MTL 550-555),
+  as the render engine hands them to the compiler. Such a stage clamps its colours
+  and may blend, which is more code than the function alone: 36 of CoreAnimation's
+  147 fragment functions compiled alone and not with a source-over on 550
+  (`1:0000:01050105`) until 01-02, two of them for a feature the device denies.
+
 ## Reading a run
 
 * `manifest.json` freezes selection, relative identities, recipes and the RT

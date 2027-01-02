@@ -68,6 +68,53 @@ struct option_set {
 };
 static struct option_set *option_sets;
 
+/* PIANO_BATCH_COLOR: what the pipeline of every fragment function renders into, as the render engine hands it to the
+ * compiler for an extended-range attachment (MTL 550-555): "[slot@]range[:operations:factors][/samples]" per attachment,
+ * separated by commas. range is enum gfx_extended_range; the operations (RGB, alpha) and the factors (source RGB,
+ * destination RGB, source alpha, destination alpha) are Metal's numbers, two hexadecimal digits each, and make the stage
+ * blend. Source-over on MTL 550, as CoreAnimation draws: "1:0000:01050105". */
+static struct gfx_extended_output color_outputs[GFX_COLOR_SLOTS];
+static uint32_t export_flags;
+
+static bool read_color_outputs(const char *text)
+{
+   while (*text) {
+      unsigned slot = 0, range = 0, samples = 1, op[2] = {0}, factor[4] = {0};
+      int used = 0;
+      if (sscanf(text, "%u@%n", &slot, &used) != 1 || !used)
+         slot = 0, used = 0;
+      text += used;
+      used = 0;
+      if (slot >= GFX_COLOR_SLOTS || sscanf(text, "%u%n", &range, &used) != 1 || range > GFX_RANGE_SPLIT)
+         return false;
+      text += used;
+      struct gfx_extended_output *out = &color_outputs[slot];
+      *out = (struct gfx_extended_output){.range = (uint8_t)range};
+      if (*text == ':') {
+         used = 0;
+         if (sscanf(text, ":%2x%2x:%2x%2x%2x%2x%n", &op[0], &op[1], &factor[0], &factor[1], &factor[2], &factor[3],
+                    &used) != 6 || !used)
+            return false;
+         text += used;
+         *out = (struct gfx_extended_output){(uint8_t)range, 1, (uint8_t)op[0], (uint8_t)op[1], (uint8_t)factor[0],
+                                            (uint8_t)factor[1], (uint8_t)factor[2], (uint8_t)factor[3]};
+         export_flags |= 1;
+      }
+      if (*text == '/') {
+         used = 0;
+         if (sscanf(text, "/%u%n", &samples, &used) != 1 || !samples || samples > 8)
+            return false;
+         text += used;
+         export_flags = samples;
+      }
+      if (*text == ',')
+         ++text;
+      else if (*text)
+         return false;
+   }
+   return true;
+}
+
 struct func_list {
    char **names;
    uint32_t *stages;
@@ -318,7 +365,12 @@ static int gfx_consume(void *context, const struct gfx_air_stage *stage)
 {
    struct compile_ctx *ctx = context;
    const char *error = NULL;
-   struct gfx_native *native = gfx_compile_native_stage(ctx->graphics_stage, stage, &error);
+   struct gfx_air_stage attached = *stage;
+   if (ctx->graphics_stage == GFX_FRAGMENT) {
+      memcpy(attached.extended, color_outputs, sizeof(attached.extended));
+      attached.export_flags = export_flags;
+   }
+   struct gfx_native *native = gfx_compile_native_stage(ctx->graphics_stage, &attached, &error);
    if (!native) {
       ctx->failed = true;
       snprintf(ctx->message, sizeof(ctx->message), "%s",
@@ -710,6 +762,11 @@ int main(int argc, char **argv)
    }
    if (constants && !read_option_sets(constants)) {
       fprintf(stderr, "cannot read option sets: %s\n", constants);
+      return 2;
+   }
+   const char *color = getenv("PIANO_BATCH_COLOR");
+   if (color && !read_color_outputs(color)) {
+      fprintf(stderr, "cannot read PIANO_BATCH_COLOR: %s\n", color);
       return 2;
    }
    out = fopen(argv[2], "w");
