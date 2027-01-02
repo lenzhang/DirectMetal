@@ -1091,7 +1091,7 @@ static NAMDirectBuffer* directHeapBuffer(id<MTLHeap> heap)
         return texture;
     }
     auto prepared = directHeapTextureLayout(desc, format->texture, cause);
-    if (!prepared)
+    if (!prepared || !directTakeSwizzle(prepared->image, desc, cause))
         return refuse(cause);
     auto* texture = [NAMDirectTexture new];
     if (!memoryless) {
@@ -2885,11 +2885,6 @@ static void directRunNoCopyDeallocator(void (^cleanup)(void*, NSUInteger), const
         return refuseDirectTexture(context, cause);
     if (layout->logical_end() > span.length)
         return refuseDirectTexture(context, "Direct texture storage exceeds its IOSurface plane");
-    // The swizzle is part of the image that Metal records in a shared texture's surface and gives its peers.
-    if (const auto swizzle = directSwizzle(desc.swizzle); !swizzle)
-        return refuseDirectTexture(context, "unknown Metal texture swizzle");
-    else if (*swizzle != tex::identity_swizzle)
-        layout = layout->subview(format->texture, {.swizzle = *swizzle});
     auto* buffer = importSurface(self, surface, cause);
     if (!buffer)
         return refuseDirectTexture(context, cause);

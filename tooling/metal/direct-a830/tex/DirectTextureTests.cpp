@@ -615,6 +615,10 @@ void subviews()
               child.mips()[1].row_pitch == parent.mips()[2].row_pitch &&
               child.layer_stride(1) == parent.layer_stride(2), "view math preserves parent mip and layer layout");
 
+        check_words(pack_texture(parent.swizzled(swizzle), {}, memory).sampled,
+                    pack_texture(parent, {.swizzle = swizzle}, memory).sampled, "a layout of its own channel order");
+        check(parent.swizzled(swizzle).swizzled(identity_swizzle).swizzle() == identity_swizzle, "the stored order again");
+
         const auto nested = child.subview(Format::bgra8_unorm,
             {.type = TextureType::d2, .base_mip = 2, .mip_count = 1, .base_layer = 1, .layer_count = 1});
         const auto flat = pack_texture(parent,

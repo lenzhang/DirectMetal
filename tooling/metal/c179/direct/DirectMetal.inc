@@ -1857,6 +1857,19 @@ static bool directShaderWritable(tex::Format format, MTLTextureUsage usage)
 static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surface);
 static tex::ChromaSite directChromaSite(IOSurfaceRef surface);
 static void directNoteHeapTexture(NAMDirectTexture* texture);
+static std::optional<tex::ComponentMapping> directSwizzle(MTLTextureSwizzleChannels channels);
+// Gives a new texture's image the channel order of its descriptor, whatever its memory is. RenderBox reads the grey and
+// alpha masks of an icon through (red, red, red, green), from a texture over a buffer: in the stored order their alpha is 1.
+static bool directTakeSwizzle(tex::TextureLayout& image, MTLTextureDescriptor* desc, const char*& cause)
+{
+    const auto swizzle = directSwizzle(desc.swizzle);
+    if (!swizzle) {
+        cause = "unknown Metal texture swizzle";
+        return false;
+    }
+    image = image.swizzled(*swizzle);
+    return true;
+}
 static SurfacePixels directSurfacePixels(IOSurfaceRef surface);
 static tex::TextureLayout directSurfaceTiles(const tex::TextureSpec& imported, const SurfacePixels& pixels);
 static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor* desc, tex::TextureLayout image,
@@ -1917,6 +1930,8 @@ static NAMDirectTexture* metalTexture(id<MTLDevice> device, MTLTextureDescriptor
         if (gDirectDeviceState->statsEnabled)
             ++gDirectDeviceState->metalAllocations;
     }
+    if (const char* cause; !directTakeSwizzle(image, desc, cause))
+        return refuse(cause);
     auto texture = [NAMDirectTexture new];
     texture.device = device;
     texture.descriptor = [desc copy];
@@ -1951,7 +1966,7 @@ static NAMDirectTexture* directSparseTexture(id<MTLDevice> device, MTLTextureDes
         return nil;
     }
     auto layout = directSparseLayout(desc, format, tileBytes, cause);
-    if (!layout)
+    if (!layout || !directTakeSwizzle(*layout, desc, cause))
         return nil;
     auto sparse = std::make_shared<DirectSparse>(*layout, tileBytes);
     try {

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 using namespace piano::a830;
@@ -163,6 +164,7 @@ struct Trace {
     const tex::TextureLayout* layout;
     const std::byte* base;
     unsigned count;
+    std::vector<uint32_t> words; // How each image is read or written, its channel order among it.
 
     void observe(const detail::MockDispatch& d)
     {
@@ -188,6 +190,8 @@ struct Trace {
                        image.height == mip.height && image.row_bytes == mip.row_pitch;
             }), "wrong mip or slice descriptor");
         }
+        for (const auto& image : d.images)
+            words.push_back(image.format_word);
         ++count;
     }
 };
@@ -213,6 +217,11 @@ int main()
             const auto batch = tiled_mipmaps(*engine, pipeline, layout, backing);
             check(engine->wait(engine->submit(batch)), "tiled fence");
             check(trace.count == 18, "incomplete tiled chain");
+            // The levels hold the stored channels, whatever order shaders read the texture in.
+            const auto plain = std::exchange(trace, {&layout, backing.contents().data(), 0}).words;
+            const auto grey = layout.swizzled({tex::Swizzle::red, tex::Swizzle::red, tex::Swizzle::red, tex::Swizzle::green});
+            check(engine->wait(engine->submit(tiled_mipmaps(*engine, pipeline, grey, backing))), "swizzled tiled fence");
+            check(trace.count == 18 && trace.words == plain, "mipmaps read through the texture's swizzle");
         }
         puts("PASS tiled mipmaps, 5 formats x 6 transitions x 3 slices");
         return 0;

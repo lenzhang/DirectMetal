@@ -15,9 +15,11 @@ Pipeline compile_tiled_mipmaps(Engine& engine)
 }
 
 Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
-                            const tex::TextureLayout& layout, const Buffer& backing)
+                            const tex::TextureLayout& texture, const Buffer& backing)
 {
     using F = tex::Format;
+    // A level is made of the stored channels of the one before it, whatever order shaders read them in.
+    const auto layout = texture.swizzled(tex::identity_swizzle);
     auto spec = layout.spec();
     uint32_t encoding = 0;
     switch (spec.format) {
@@ -28,7 +30,7 @@ Engine::Batch tiled_mipmaps(Engine& engine, const Pipeline& pipeline,
     default: break;
     }
     const auto destination = encoding == 1 ?
-        layout.subview(spec.format, {.type = spec.type, .swizzle = layout.swizzle()}) : layout;
+        layout.subview(spec.format, {.type = spec.type}) : layout;
     const tex::GpuAllocation allocation{backing.gpu_address(), backing.size()};
     auto image = [&](uint32_t level, uint32_t slice, bool write) {
         const auto& mip = layout.mips()[level];

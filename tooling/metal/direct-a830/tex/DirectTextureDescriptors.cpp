@@ -385,6 +385,13 @@ uint64_t TextureLayout::minimum_backing_bytes() const
     return spec_.format == Format::a8_unorm ? logical_end() : size_;
 }
 
+TextureLayout TextureLayout::swizzled(const ComponentMapping& swizzle) const
+{
+    auto result = *this;
+    result.swizzle_ = swizzle;
+    return result;
+}
+
 TextureLayout TextureLayout::subview(Format format, const TextureView& view) const
 {
     if (spec_.format == Format::depth32_stencil8 && format == Format::x32_stencil8)

@@ -178,6 +178,8 @@ public:
     // 2D/2D-array or whole-volume 3D alias with view-local levels and
     // allocation-relative offsets.
     TextureLayout subview(Format format, const TextureView& view) const;
+    // The same image, whose channels shaders read in this order.
+    TextureLayout swizzled(const ComponentMapping& swizzle) const;
 
     const TextureSpec& spec() const { return spec_; }
     std::span<const MipLayout> mips() const { return {mips_.data(), spec_.mip_levels}; }
